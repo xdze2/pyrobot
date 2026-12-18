@@ -30,6 +30,8 @@ class Config:
     camera_size: tuple[int, int] = (800, 600)
     camera_sensor_size: tuple[int, int] = (1640, 1232)
     camera_fps: int = 20
+    # NoIR module (no infrared filter): its tuning fixes the magenta cast.
+    camera_tuning: str | None = "imx219_noir.json"
 
     # --- Time-of-flight (VL53L5CX, 8x8 zones, I2C 0x29).
     tof_frequency_hz: int = 15

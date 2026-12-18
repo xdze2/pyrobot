@@ -31,7 +31,13 @@ class _FrameSink(io.BufferedIOBase):
 class Camera:
     def __init__(self, cfg: Config):
         self._cfg = cfg
-        self._cam = Picamera2()
+        tuning = None
+        if cfg.camera_tuning:
+            try:
+                tuning = Picamera2.load_tuning_file(cfg.camera_tuning)
+            except RuntimeError:
+                log.warning("tuning file %s not found, using default", cfg.camera_tuning)
+        self._cam = Picamera2(tuning=tuning)
 
     def start(self, on_frame: Callable[[bytes], None]) -> None:
         config = self._cam.create_video_configuration(
