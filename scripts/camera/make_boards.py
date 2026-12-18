@@ -8,6 +8,8 @@ Outputs in output/print/:
   charuco_a4.pdf      the same board to print, if preferred
   markers_a4.pdf      2 movement-calibration markers (ArUco 4x4, 100 mm) on
                       one page; IDs chosen for the fewest black cells
+  landmarks_a4.pdf    6 more (ids 24 32 5 9 45 46), 2 per page, to stick
+                      around the room as map landmarks
 
 Print at 100 % / "actual size" (no "fit to page"); draft / toner-saving
 mode is fine. Check the 100 mm scale bar with a ruler: the measured sizes
@@ -34,6 +36,8 @@ CHARUCO_DICT = cv2.aruco.DICT_5X5_100
 # dim light; a separate dictionary from the calibration board.
 MARKER_MM = 100.0
 MARKER_IDS = [8, 19]  # the lightest markers of the dictionary (4 and 5 black bits of 16)
+# Landmarks placed around the room for the map: the next lightest (5-6 bits).
+LANDMARK_IDS = [24, 32, 5, 9, 45, 46]
 MARKER_DICT = cv2.aruco.DICT_4X4_50
 
 
@@ -147,3 +151,7 @@ if __name__ == "__main__":
     print(f"wrote {OUT / 'charuco_screen.png'}")
     save_pdf([charuco_page()], OUT / "charuco_a4.pdf")
     save_pdf([markers_page(MARKER_IDS)], OUT / "markers_a4.pdf")
+    save_pdf(
+        [markers_page(LANDMARK_IDS[k : k + 2]) for k in range(0, len(LANDMARK_IDS), 2)],
+        OUT / "landmarks_a4.pdf",
+    )
