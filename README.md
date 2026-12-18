@@ -9,7 +9,7 @@ Raspberry on wheels: a Pimoroni Trilobot (Raspberry Pi 4) driven from a web page
 | Part | Interface |
 |---|---|
 | 2 DC motors (no encoders), DRV8833 H-bridge | GPIO 26 (enable), 8, 9, 10, 11 |
-| Rear caster wheel (keeps the robot level) | |
+| Rear plastic skid, slides on the floor (keeps the robot level) | |
 | VL53L5CX 8x8 time-of-flight, ~11 cm above the floor | I2C `0x29` |
 | Camera Module v2 NoIR (IMX219) | CSI |
 | MPU6050 IMU | I2C `0x68` |
@@ -45,6 +45,16 @@ pyrobot/
 deploy/pyrobot.service
 scripts/deploy.sh    rsync to the robot + restart the service
 ```
+
+## Turning (closed loop)
+
+The page's turn buttons (and `{"type": "turn", "angle": deg}` on the
+WebSocket) turn in place to a heading measured by the gyro
+(`pyrobot/control.py`): full power far from the target, proportional within
+~10°, brake within 0.5°, done once still within 1.5°. The skid and a
+dragging cable add friction, so the minimum push (0.25) is above the
+measured dead zone (~0.20). Measured: 90° in ~1.4 s, 10° in ~0.5 s, final
+error under 0.5°.
 
 ## Run
 

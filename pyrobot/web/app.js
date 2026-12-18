@@ -26,6 +26,7 @@ function connect() {
     if (msg.type === "hello") config = msg.config;
     else if (msg.type === "tof") updateTof(msg);
     else if (msg.type === "state") showState(msg);
+    else if (msg.type === "goal_done") showGoalDone(msg);
   };
 }
 
@@ -281,6 +282,21 @@ for (const b of document.querySelectorAll("#pad button")) {
 }
 
 $("zeroHeading").addEventListener("click", () => send({ type: "reset_heading" }));
+
+// Turn buttons: angles are counter-clockwise positive on the wire.
+for (const b of document.querySelectorAll("[data-turn]")) {
+  b.addEventListener("click", () => {
+    send({ type: "turn", angle: Number(b.dataset.turn) });
+    $("goal").textContent = "turning…";
+  });
+}
+
+function showGoalDone(g) {
+  const text = g.status === "done"
+    ? `turn done: error ${Math.abs(g.error).toFixed(1)}° in ${g.duration}s`
+    : `turn ${g.status}`;
+  $("goal").textContent = text;
+}
 
 $("power").addEventListener("input", () => {
   $("powerOut").textContent = `${Math.round($("power").value * 100)}%`;

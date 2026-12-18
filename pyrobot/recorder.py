@@ -49,6 +49,9 @@ class Recorder:
         if imu is not None and imu.state.calibrated:
             s = imu.state
             row |= {"heading": round(s.heading, 3), "rate": round(s.rate, 3), "bias": round(s.bias, 4)}
+        goal = self._robot.goal
+        if goal is not None:
+            row["target"] = goal.target
         tof = self.latest_tof
         if tof is not None and tof["t"] != self._last_tof_t:
             self._last_tof_t = tof["t"]

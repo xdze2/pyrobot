@@ -10,6 +10,8 @@ WebSocket /ws protocol
   client -> server
     {"type": "drive", "speed": -1..1, "turn": -1..1}  repeat every ~100 ms
     {"type": "stop"}
+    {"type": "turn", "angle": deg}  turn in place, CCW positive; cancelled
+      by any drive/stop -> {"type": "goal_done", "status": "done"|"timeout"|...}
     {"type": "reset_heading"}
     {"type": "record_start", "name": str}  /  {"type": "record_stop"}
       -> {"type": "record_saved", "path": str, "rows": n}  (JSONL on the robot)
@@ -27,6 +29,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 
 from pyrobot.config import Config
+from pyrobot.control import Turn
 from pyrobot.hardware import Hardware, create_hardware
 from pyrobot.recorder import Recorder
 from pyrobot.robot import Robot
@@ -94,6 +97,7 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
     robot = Robot(hw.motors, cfg, imu=hw.imu)
     hub = Hub()
     recorder = Recorder(cfg, robot)
+    robot.on_goal_done = lambda result: hub.publish({"type": "goal_done", **result})
 
     async def state_loop():
         while True:
@@ -140,6 +144,7 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
 
         tasks = [
             asyncio.create_task(robot.watchdog_loop()),
+            asyncio.create_task(robot.control_loop()),
             asyncio.create_task(state_loop()),
             asyncio.create_task(recorder.loop()),
         ]
@@ -191,13 +196,17 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                         robot.drive(float(msg.get("speed", 0)), float(msg.get("turn", 0)))
                     elif kind == "stop":
                         robot.stop()
+                    elif kind == "turn" and hw.imu:
+                        # Relative angle, degrees, counter-clockwise positive.
+                        heading = hw.imu.state.heading
+                        robot.start_goal(Turn(target=heading + float(msg["angle"])))
                     elif kind == "reset_heading" and hw.imu:
                         hw.imu.reset_heading()
                     elif kind == "record_start":
                         recorder.start(str(msg.get("name", "run")))
                     elif kind == "record_stop" and recorder.recording:
                         client.push({"type": "record_saved", **recorder.stop()})
-                except (ValueError, TypeError, AttributeError):
+                except (ValueError, TypeError, AttributeError, KeyError, RuntimeError):
                     log.warning("ignoring malformed message")
         except WebSocketDisconnect:
             pass

@@ -37,6 +37,9 @@ class Config:
     imu_rate_hz: int = 200
     imu_calibration_s: float = 1.0  # robot must be still at start-up
 
+    # --- Closed-loop goals (turn by angle...).
+    control_rate_hz: int = 50
+
     # --- Run recorder (logs for tuning and checking the control loops).
     record_rate_hz: int = 50
     record_dir: str = "~/pyrobot-logs"

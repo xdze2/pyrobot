@@ -1,4 +1,4 @@
-"""Drive commands and the safety stop (watchdog)."""
+"""Drive commands, closed-loop goals and the safety stop (watchdog)."""
 
 import asyncio
 import time
@@ -31,18 +31,63 @@ class Robot:
         self.left = 0.0
         self.right = 0.0
         self.watchdog_stops = 0
+        self.goal = None  # e.g. control.Turn, updated by control_loop()
+        self.on_goal_done: Callable[[dict], None] | None = None
 
     def drive(self, speed: float, turn: float) -> None:
         """Must be repeated more often than `command_timeout_s`."""
+        self.cancel_goal("manual")
         left, right = mix(speed, turn)
         self._set(left * self._cfg.max_power, right * self._cfg.max_power)
         self._last_command = self._clock()
 
     def stop(self) -> None:
+        self.cancel_goal("stopped")
         self._set(0.0, 0.0)
+
+    # -- closed-loop goals --------------------------------------------------
+
+    def start_goal(self, goal) -> None:
+        if self.imu is None or not self.imu.state.calibrated:
+            raise RuntimeError("no heading: the IMU is not ready")
+        self.cancel_goal("replaced")
+        self.goal = goal
+
+    def cancel_goal(self, reason: str) -> None:
+        goal, self.goal = self.goal, None
+        if goal is None:
+            return
+        self._set(0.0, 0.0)
+        self._goal_done({"kind": goal.kind, "status": reason, "target": round(goal.target, 2)})
+
+    def control_step(self) -> None:
+        if self.goal is None:
+            return
+        s = self.imu.state
+        out = self.goal.update(s.heading, s.rate, self._clock())
+        if out is None:
+            goal, self.goal = self.goal, None
+            self._set(0.0, 0.0)
+            self._goal_done(goal.result)
+        else:
+            cap = self._cfg.max_power
+            left, right = (max(-cap, min(cap, w)) for w in out)
+            self._set(left, right)
+
+    async def control_loop(self) -> None:
+        period = 1 / self._cfg.control_rate_hz
+        while True:
+            self.control_step()
+            await asyncio.sleep(period)
+
+    def _goal_done(self, result: dict) -> None:
+        if self.on_goal_done is not None:
+            self.on_goal_done(result)
 
     def check_watchdog(self) -> bool:
         """Stop if moving without a fresh command. True if it stopped."""
+        if self.goal is not None:
+            return False  # goals have their own timeout
         moving = self.left != 0.0 or self.right != 0.0
         if moving and self._clock() - self._last_command > self._cfg.command_timeout_s:
             self.stop()
@@ -64,6 +109,8 @@ class Robot:
         if self.imu is not None and self.imu.state.calibrated:
             s = self.imu.state
             state |= {"heading": round(s.heading, 2), "rate": round(s.rate, 2)}
+        if self.goal is not None:
+            state["goal"] = {"kind": self.goal.kind, "target": round(self.goal.target, 2)}
         return state
 
     def _set(self, left: float, right: float) -> None:

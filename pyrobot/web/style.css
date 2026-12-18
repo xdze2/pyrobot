@@ -114,6 +114,13 @@ main {
 .pad button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
 .pad button.stop { color: var(--danger); }
 
+.turns { display: flex; gap: 6px; }
+.turns button {
+  flex: 1; padding: 6px 0; font: inherit; font-size: 13px;
+  border: 1px solid var(--border); border-radius: 6px;
+  background: var(--bg); color: var(--text); cursor: pointer;
+}
+.goal { min-height: 1.2em; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .row { display: flex; align-items: center; gap: 10px; font-size: 14px; }
 .row input[type=range] { flex: 1; }
 .row output { width: 3em; text-align: right; font-variant-numeric: tabular-nums; }

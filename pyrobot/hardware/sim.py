@@ -83,9 +83,10 @@ class SimImu:
     Same interface as hardware.imu.Imu (state, set_motors_stopped...).
     """
 
-    MAX_RATE_DPS = 300.0  # spin rate at full opposite wheel power
-    DEAD_ZONE = 0.15  # wheel power below which the robot does not turn
-    TIME_CONSTANT_S = 0.08  # how fast the rate follows the command
+    # Measured on the robot (see control.py).
+    DEAD_ZONE = 0.20  # wheel power below which the robot does not turn
+    DPS_PER_POWER = 200.0  # spin rate per unit of power above the dead zone
+    TIME_CONSTANT_S = 0.05  # how fast the rate follows the command
 
     def __init__(self, cfg: Config, motors: SimMotors):
         from pyrobot.hardware.imu import ImuState
@@ -121,8 +122,7 @@ class SimImu:
         if abs(diff) < self.DEAD_ZONE:
             target = 0.0
         else:
-            target = math.copysign(abs(diff) - self.DEAD_ZONE, diff) / (1 - self.DEAD_ZONE)
-        target *= self.MAX_RATE_DPS
+            target = math.copysign(abs(diff) - self.DEAD_ZONE, diff) * self.DPS_PER_POWER
         self._rate += (target - self._rate) * min(1.0, dt / self.TIME_CONSTANT_S)
         self._heading += self._rate * dt
         self.state = self._state_cls(t, self._heading, self._rate, 0.0, True)
