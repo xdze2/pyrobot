@@ -6,7 +6,10 @@ WebSocket /ws protocol
     {"type": "hello", "config": {...}}
     {"type": "tof", "t": s, "distance": [64 mm], "valid": [64 bool]}
     {"type": "state", "left": p, "right": p, "heading": deg, "rate": deg/s,
-     "camera_fps": f, "recording": bool, ...}  (5 Hz; heading CCW positive)
+     "pose": {x, y, heading}, "camera_fps": f, "recording": bool, ...}
+     (5 Hz; heading CCW positive; pose = position on the map, metres)
+    {"type": "map", "cell_m": m, "size": n, "data": base64 n*n bytes (0 free,
+     128 unknown, 255 occupied; row 0 = lowest y), "pose": {...}, ...}
   client -> server
     {"type": "drive", "speed": -1..1, "turn": -1..1}  repeat every ~100 ms
     {"type": "stop"}
@@ -14,6 +17,9 @@ WebSocket /ws protocol
       by any drive/stop -> {"type": "goal_done", "status": "done"|"timeout"|...}
     {"type": "straight", "distance": m}  drive straight (max 1 m), negative =
       backward; distance estimated from the speed model (no encoders)
+    {"type": "scan"}  turn to the stops of cfg.scan_offsets_deg, collect ToF
+      readings, add them to the map -> goal_done (with "match") + map
+    {"type": "map_reset"}  empty map, robot back at the origin
     {"type": "reset_heading"}
     {"type": "record_start", "name": str}  /  {"type": "record_stop"}
       -> {"type": "record_saved", "path": str, "rows": n}  (JSONL on the robot)
@@ -31,8 +37,9 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 
 from pyrobot.config import Config
-from pyrobot.control import Straight, Turn
+from pyrobot.control import Scan, Straight, Turn
 from pyrobot.hardware import Hardware, create_hardware
+from pyrobot.mapping import Mapper
 from pyrobot.recorder import Recorder
 from pyrobot.robot import Robot
 
@@ -99,7 +106,28 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
     robot = Robot(hw.motors, cfg, imu=hw.imu)
     hub = Hub()
     recorder = Recorder(cfg, robot)
-    robot.on_goal_done = lambda result: hub.publish({"type": "goal_done", **result})
+    mapper = Mapper(cfg)
+    goals = {"active": None}  # the goal object started here, for its data
+
+    def imu_heading() -> float:
+        return hw.imu.state.heading if hw.imu else 0.0
+
+    def start_goal(goal) -> None:
+        robot.start_goal(goal)  # cancels (and reports) the previous one first
+        goals["active"] = goal
+
+    def on_goal_done(result: dict) -> None:
+        goal, goals["active"] = goals["active"], None
+        if isinstance(goal, Straight) and result.get("distance"):
+            mapper.moved(result["distance"], goal.heading)
+        elif isinstance(goal, Scan) and goal.readings:
+            t0 = time.monotonic()
+            result = result | {"match": mapper.add_scan(goal.readings)}
+            log.info("scan added in %.0f ms: %s", (time.monotonic() - t0) * 1000, result["match"])
+            hub.publish(mapper.message(imu_heading()))
+        hub.publish({"type": "goal_done", **result})
+
+    robot.on_goal_done = on_goal_done
 
     async def state_loop():
         while True:
@@ -107,6 +135,7 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                 {
                     "type": "state",
                     **robot.state(),
+                    "pose": mapper.pose(imu_heading()).as_dict(),
                     "camera_fps": hub.camera_fps,
                     "clients": len(hub.clients),
                     "recording": recorder.recording,
@@ -138,6 +167,8 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
 
             def on_tof(frame):
                 recorder.latest_tof = frame
+                if hasattr(robot.goal, "on_tof"):
+                    robot.goal.on_tof(frame)
                 hub.publish({"type": "tof", **frame})
 
             hw.tof.start(from_thread(on_tof))
@@ -186,6 +217,7 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
             )
         )
         client = Client(ws)
+        client.push(mapper.message(imu_heading()))
         hub.clients.add(client)
         sender = asyncio.create_task(client.send_loop())
         log.info("client connected (%d)", len(hub.clients))
@@ -201,12 +233,20 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                     elif kind == "turn" and hw.imu:
                         # Relative angle, degrees, counter-clockwise positive.
                         heading = hw.imu.state.heading
-                        robot.start_goal(Turn(target=heading + float(msg["angle"])))
+                        start_goal(Turn(target=heading + float(msg["angle"])))
                     elif kind == "straight" and hw.imu:
                         # Metres, negative = backward; holds the current heading.
                         distance = max(-1.0, min(1.0, float(msg["distance"])))
-                        robot.start_goal(Straight(distance, hw.imu.state.heading))
+                        start_goal(Straight(distance, hw.imu.state.heading))
+                    elif kind == "scan" and hw.imu:
+                        h0 = hw.imu.state.heading
+                        stops = [h0 + a for a in cfg.scan_offsets_deg]
+                        start_goal(Scan(stops, final=h0))
+                    elif kind == "map_reset":
+                        mapper.reset()
+                        hub.publish(mapper.message(imu_heading()))
                     elif kind == "reset_heading" and hw.imu:
+                        mapper.heading_zeroed(hw.imu.state.heading)
                         hw.imu.reset_heading()
                     elif kind == "record_start":
                         recorder.start(str(msg.get("name", "run")))

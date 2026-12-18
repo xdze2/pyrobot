@@ -1,0 +1,272 @@
+"""Top-down map of the room from ToF scans.
+
+The map is an occupancy grid: each cell holds evidence (log-odds) that it
+is occupied, > 0 obstacle, < 0 free, 0 unknown. A scan is a set of ToF
+readings taken at stops while turning in place; each of the 8 columns of a
+reading becomes a ray: free cells along it, an obstacle at its end.
+
+The robot's position comes from dead reckoning (the straight drive's
+distance estimate, ±6 %). Before adding a scan, it is matched against the
+map built so far (search for the small shift that lines the new hits up
+with the known obstacles), which corrects that drift.
+
+Frames: x forward at the map's heading 0, y to the left, heading CCW (deg).
+"""
+
+import base64
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+from pyrobot.config import Config
+
+HIT = 0.9  # evidence added at a ray's end
+MISS = -0.4  # ... and along it (weaker: a thin ray may graze an obstacle)
+LIMIT = 4.0  # cap, so the map can still change when things move
+
+
+@dataclass
+class Pose:
+    x: float = 0.0  # m
+    y: float = 0.0
+    heading: float = 0.0  # deg, CCW
+
+    def as_dict(self) -> dict:
+        return {"x": round(self.x, 3), "y": round(self.y, 3), "heading": round(self.heading, 2)}
+
+
+@dataclass
+class Ray:
+    bearing: float  # deg, relative to the robot heading, CCW (left) positive
+    range: float  # m, from the sensor
+    hit: bool = True  # False: nothing within range, only free space
+
+
+def reading_rays(distance, valid, cfg: Config) -> list[Ray]:
+    """The 8 rays of one ToF frame: nearest obstacle in each column."""
+    rays = []
+    col_width = cfg.tof_hfov_deg / 8
+    for col in range(8):
+        best, far = None, False
+        for row in cfg.map_rows:
+            i = row * 8 + col
+            if not valid[i]:
+                continue
+            floor = cfg.tof_floor_mm[row]
+            if floor and distance[i] >= 0.85 * floor:
+                continue  # the floor, not an obstacle
+            d = distance[i] / 1000
+            if d > cfg.map_max_range_m:
+                far = True
+            elif d > 0.03 and (best is None or d < best):
+                best = d
+        # Column 0 is on the left of the image: positive (CCW) bearing.
+        bearing = (3.5 - col) * col_width
+        if best is not None:
+            rays.append(Ray(bearing, best))
+        elif far:  # an obstacle farther away: free up to the range limit
+            rays.append(Ray(bearing, cfg.map_max_range_m, hit=False))
+    return rays
+
+
+def median_frame(frames: list[dict]) -> tuple[list[int], list[bool]]:
+    """Combine a few frames taken at the same place (less jitter)."""
+    distance, valid = [], []
+    for i in range(64):
+        values = [f["distance"][i] for f in frames if f["valid"][i]]
+        # Valid in most frames, or it is a flickering edge.
+        ok = len(values) * 2 > len(frames)
+        valid.append(ok)
+        distance.append(int(np.median(values)) if ok else 0)
+    return distance, valid
+
+
+class OccupancyGrid:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.cell = cfg.map_cell_m
+        self.size = cfg.map_size_cells
+        self.logodds = np.zeros((self.size, self.size), np.float32)
+
+    def to_cells(self, xy: np.ndarray) -> np.ndarray:
+        """World points (N, 2) -> integer (col, row), origin in the middle."""
+        return np.floor(xy / self.cell).astype(np.int64) + self.size // 2
+
+    def _inside(self, cells: np.ndarray) -> np.ndarray:
+        return np.all((cells >= 0) & (cells < self.size), axis=1)
+
+    @property
+    def occupied_cells(self) -> int:
+        return int(np.count_nonzero(self.logodds > 0.5))
+
+    def integrate(self, pose: Pose, rays: list[Ray]) -> None:
+        sensor = self.sensor_position(pose)
+        # A column is ~5.6 deg wide: 7 sub-rays fill the wedge.
+        width = self.cfg.tof_hfov_deg / 8
+        offsets = [width * (k / 6 - 0.5) for k in range(7)]
+        free, hits = [], []
+        for ray in rays:
+            for db in offsets:
+                a = math.radians(pose.heading + ray.bearing + db)
+                direction = np.array([math.cos(a), math.sin(a)])
+                steps = np.arange(0.0, ray.range - self.cell, self.cell / 2)
+                free.append(sensor + steps[:, None] * direction)
+                if ray.hit:
+                    hits.append(sensor + ray.range * direction)
+        if not free:
+            return
+        free_cells = self._unique(np.concatenate(free) if free else np.empty((0, 2)))
+        hit_cells = self._unique(np.array(hits).reshape(-1, 2))
+        # A cell both crossed and hit counts as hit.
+        hit_set = {tuple(c) for c in hit_cells}
+        free_cells = np.array([c for c in free_cells if tuple(c) not in hit_set]).reshape(-1, 2)
+        for cells, delta in ((free_cells, MISS), (hit_cells, HIT)):
+            if len(cells):
+                self.logodds[cells[:, 1], cells[:, 0]] += delta
+        np.clip(self.logodds, -LIMIT, LIMIT, out=self.logodds)
+
+    def _unique(self, xy: np.ndarray) -> np.ndarray:
+        cells = self.to_cells(xy)
+        cells = cells[self._inside(cells)]
+        return np.unique(cells, axis=0) if len(cells) else cells
+
+    def sensor_position(self, pose: Pose) -> np.ndarray:
+        a = math.radians(pose.heading)
+        return np.array([pose.x, pose.y]) + self.cfg.tof_offset_m * np.array([math.cos(a), math.sin(a)])
+
+    def hit_points(self, pose: Pose, rays: list[tuple[float, Ray]]) -> np.ndarray:
+        """World points of the rays' ends; `rays` pairs a heading offset
+        (from `pose.heading`) with each ray."""
+        points = []
+        for dh, ray in rays:
+            p = Pose(pose.x, pose.y, pose.heading + dh)
+            a = math.radians(p.heading + ray.bearing)
+            points.append(self.sensor_position(p) + ray.range * np.array([math.cos(a), math.sin(a)]))
+        return np.array(points).reshape(-1, 2)
+
+    def match_evidence(self) -> np.ndarray:
+        """Obstacle evidence, spread to the neighbouring cells at half
+        strength: a hit one cell off a known wall still counts."""
+        e = np.clip(self.logodds, 0, None)
+        spread = e.copy()
+        for axis in (0, 1):
+            for shift in (-1, 1):
+                spread = np.maximum(spread, np.roll(e, shift, axis=axis) * 0.5)
+        return spread
+
+    def match(
+        self, pose: Pose, rays: list[tuple[float, Ray]], max_shift_m=0.12, max_turn_deg=4.0
+    ) -> tuple[Pose, dict]:
+        """Brute-force search for the pose near `pose` where the scan's hits
+        land best on known obstacles. Returns the best pose and the stats."""
+        evidence = self.match_evidence()
+        best = (-1.0, 0.0, 0.0, 0.0)  # score, dx, dy, dturn
+        shifts = np.arange(-max_shift_m, max_shift_m + 1e-9, self.cell)
+        dx, dy = (g.ravel() for g in np.meshgrid(shifts, shifts))
+        # Prefer the smallest correction when scores tie (flat walls).
+        penalty = 0.02 * np.hypot(dx, dy) / self.cell
+        for dturn in np.arange(-max_turn_deg, max_turn_deg + 1e-9, 1.0):
+            base = self.hit_points(Pose(pose.x, pose.y, pose.heading + dturn), rays)
+            if not len(base):
+                return pose, {"matched": False, "reason": "no hits"}
+            pts = base[None, :, :] + np.stack([dx, dy], axis=1)[:, None, :]
+            cells = self.to_cells(pts.reshape(-1, 2)).reshape(len(dx), -1, 2)
+            np.clip(cells, 0, self.size - 1, out=cells)
+            score = evidence[cells[..., 1], cells[..., 0]].sum(axis=1) - penalty - 0.05 * abs(dturn)
+            k = int(np.argmax(score))
+            if score[k] > best[0]:
+                best = (float(score[k]), float(dx[k]), float(dy[k]), float(dturn))
+        score, bx, by, bt = best
+        # Score of the uncorrected pose, to report how much matching helped.
+        base = self.hit_points(pose, rays)
+        cells = np.clip(self.to_cells(base), 0, self.size - 1)
+        before = float(evidence[cells[:, 1], cells[:, 0]].sum())
+        stats = {
+            "matched": True,
+            "shift_m": [round(bx, 3), round(by, 3)],
+            "turn_deg": round(bt, 1),
+            "score_before": round(before, 1),
+            "score_after": round(score, 1),
+            "hits": len(base),
+        }
+        return Pose(pose.x + bx, pose.y + by, pose.heading + bt), stats
+
+    def encode(self) -> str:
+        """Cells as bytes (0 = sure free, 128 = unknown, 255 = sure
+        occupied), row 0 = smallest y, base64."""
+        img = np.round(128 + self.logodds * (127 / LIMIT)).astype(np.uint8)
+        return base64.b64encode(img.tobytes()).decode()
+
+
+class Mapper:
+    """The map and the robot's position on it."""
+
+    MIN_OCCUPIED_TO_MATCH = 15  # an almost empty map gives no reference
+    MIN_FIT = 0.4  # mean evidence per hit for a match to count (HIT = 0.9)
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.reset()
+
+    def reset(self) -> None:
+        self.grid = OccupancyGrid(self.cfg)
+        self.x = self.y = 0.0
+        # Map heading = IMU heading + offset (the IMU heading can be zeroed,
+        # and scan matching corrects it).
+        self.heading_offset = 0.0
+        self.scans = 0
+        self.last_match: dict | None = None
+
+    def pose(self, imu_heading: float) -> Pose:
+        return Pose(self.x, self.y, imu_heading + self.heading_offset)
+
+    def heading_zeroed(self, old_imu_heading: float) -> None:
+        """The IMU heading was reset to 0: keep the map consistent."""
+        self.heading_offset += old_imu_heading
+
+    def moved(self, distance: float, imu_heading: float) -> None:
+        """Dead reckoning after a straight drive at `imu_heading`."""
+        a = math.radians(imu_heading + self.heading_offset)
+        self.x += distance * math.cos(a)
+        self.y += distance * math.sin(a)
+
+    def add_scan(self, readings: list[tuple[float, list, list]], match=True) -> dict:
+        """`readings`: (imu heading, distance[64], valid[64]) per stop."""
+        if not readings:
+            return {"matched": False, "reason": "no readings"}
+        ref = readings[0][0]
+        rays = [
+            (h - ref, ray)
+            for h, distance, valid in readings
+            for ray in reading_rays(distance, valid, self.cfg)
+            if ray.hit  # matching uses the obstacles only
+        ]
+        pose = self.pose(ref)
+        stats = {"matched": False, "reason": "first scan"}
+        if match and self.grid.occupied_cells >= self.MIN_OCCUPIED_TO_MATCH and rays:
+            corrected, stats = self.grid.match(pose, rays)
+            # Only trust a clear fit: enough of the hits on known obstacles.
+            # Otherwise (new area, something moved) keep dead reckoning.
+            good = stats["score_after"] >= self.MIN_FIT * stats["hits"]
+            if good:
+                self.x, self.y = corrected.x, corrected.y
+                self.heading_offset += corrected.heading - pose.heading
+            else:
+                stats = stats | {"matched": False, "reason": "weak match, kept dead reckoning"}
+        for h, distance, valid in readings:
+            self.grid.integrate(self.pose(h), reading_rays(distance, valid, self.cfg))
+        self.scans += 1
+        self.last_match = stats
+        return stats
+
+    def message(self, imu_heading: float) -> dict:
+        return {
+            "type": "map",
+            "cell_m": self.grid.cell,
+            "size": self.grid.size,
+            "data": self.grid.encode(),
+            "pose": self.pose(imu_heading).as_dict(),
+            "scans": self.scans,
+            "match": self.last_match,
+        }

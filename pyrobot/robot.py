@@ -68,7 +68,10 @@ class Robot:
         if goal is None:
             return
         self._set(0.0, 0.0)
-        self._goal_done({"kind": goal.kind, "status": reason, "target": round(goal.target, 2)})
+        result = {"kind": goal.kind, "status": reason, "target": round(goal.target, 2)}
+        if hasattr(goal, "progress"):
+            result |= goal.progress()
+        self._goal_done(result)
 
     def control_step(self) -> None:
         if self.handled:

@@ -8,6 +8,7 @@ dependencies = [
     "uvicorn",
     "websockets",
     "smbus2",  # pure Python, also used by the tests
+    "numpy",  # the map; on the Pi from apt (python3-numpy)
 ]
 
 [project.optional-dependencies]

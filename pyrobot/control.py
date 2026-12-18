@@ -154,6 +154,10 @@ class Straight:
     def target(self) -> float:
         return self.distance
 
+    def progress(self) -> dict:
+        """For a cancelled drive: how far it got (estimated)."""
+        return {"distance": round(math.copysign(self._travelled, self.distance), 3)}
+
     def update(self, heading: float, rate: float, t: float) -> tuple[float, float] | None:
         g = self.gains
         if self._start_t is None:
@@ -193,6 +197,95 @@ class Straight:
             "target": round(self.distance, 3),
             "distance": round(travelled, 3),  # estimated, from the speed model
             "heading_error": round(wrap180(self.heading - heading), 2),
+            "duration": round(t - self._start_t if self._start_t is not None else 0.0, 2),
+        }
+        return None
+
+
+@dataclass
+class Scan:
+    """Turn to each heading in turn, stop, and collect ToF frames there.
+
+    `on_tof()` must be fed the ToF frames while the goal runs. At the end
+    `readings` holds (heading, distance[64], valid[64]) per stop, each the
+    median of a few frames. `final` is a heading to return to afterwards.
+    """
+
+    headings: list[float]
+    final: float | None = None
+    frames_per_stop: int = 3
+    settle_s: float = 0.25  # after the turn, before trusting the ToF
+    stop_timeout_s: float = 2.0  # no ToF frames: give up
+    kind: str = "scan"
+
+    readings: list = field(default_factory=list)
+    result: dict | None = None
+    _index: int = 0
+    _turn: Turn | None = None
+    _dwell_since: float | None = None
+    _collecting: bool = False
+    _frames: list = field(default_factory=list)
+    _heading: float = 0.0
+    _start_t: float | None = None
+
+    @property
+    def target(self) -> float:
+        return float(len(self.headings))
+
+    def progress(self) -> dict:
+        return {"stops": len(self.readings)}
+
+    def on_tof(self, frame: dict) -> None:
+        if self._collecting:
+            self._frames.append(frame)
+
+    def update(self, heading: float, rate: float, t: float) -> tuple[float, float] | None:
+        from pyrobot.mapping import median_frame  # numpy only when scanning
+
+        if self._start_t is None:
+            self._start_t = t
+        self._heading = heading
+        if self._dwell_since is None:
+            if self._turn is None:
+                if self._index < len(self.headings):
+                    goal = self.headings[self._index]
+                elif self.final is not None:
+                    goal = self.final
+                else:
+                    return self._finish(t, "done")
+                self._turn = Turn(target=goal)
+            out = self._turn.update(heading, rate, t)
+            if out is not None:
+                return out
+            status = self._turn.result["status"]
+            self._turn = None
+            if status != "done":
+                return self._finish(t, f"turn {status}")
+            if self._index >= len(self.headings):  # back at `final`
+                return self._finish(t, "done")
+            self._dwell_since, self._frames = t, []
+            return (0.0, 0.0)
+
+        # Stopped at a heading: wait, then collect frames.
+        if t - self._dwell_since >= self.settle_s:
+            self._collecting = True
+        if len(self._frames) >= self.frames_per_stop:
+            self._collecting = False
+            self.readings.append((heading, *median_frame(self._frames)))
+            self._index += 1
+            self._dwell_since = None
+            return (0.0, 0.0)
+        if t - self._dwell_since > self.stop_timeout_s:
+            return self._finish(t, "no tof")
+        return (0.0, 0.0)
+
+    def _finish(self, t: float, status: str) -> None:
+        self._collecting = False
+        self.result = {
+            "kind": self.kind,
+            "status": status,
+            "target": self.target,
+            "stops": len(self.readings),
             "duration": round(t - self._start_t if self._start_t is not None else 0.0, 2),
         }
         return None

@@ -27,6 +27,7 @@ function connect() {
     else if (msg.type === "tof") updateTof(msg);
     else if (msg.type === "state") showState(msg);
     else if (msg.type === "goal_done") showGoalDone(msg);
+    else if (msg.type === "map") updateMap(msg);
   };
 }
 
@@ -224,6 +225,7 @@ function showState(s) {
   // Shown clockwise positive like a compass; the robot uses CCW internally.
   if (s.heading !== undefined) $("heading").textContent = `${(-s.heading).toFixed(1)}°`;
   $("lifted").hidden = !s.handled;
+  if (s.pose) { pose = s.pose; drawMap(); }
   setBar($("barL"), s.left);
   setBar($("barR"), s.right);
 }
@@ -293,10 +295,149 @@ for (const b of document.querySelectorAll("[data-turn]")) {
 }
 
 function showGoalDone(g) {
-  const text = g.status === "done"
-    ? `turn done: error ${Math.abs(g.error).toFixed(1)}° in ${g.duration}s`
-    : `turn ${g.status}`;
+  let text = `${g.kind} ${g.status}`;
+  if (g.kind === "turn" && g.status === "done") {
+    text = `turn done: error ${Math.abs(g.error).toFixed(1)}° in ${g.duration}s`;
+  } else if (g.kind === "straight" && g.distance !== undefined) {
+    text = `straight ${g.status}: ~${Math.round(Math.abs(g.distance) * 100)} cm`;
+  } else if (g.kind === "scan") {
+    text = `scan ${g.status}: ${g.stops} stops in ${g.duration ?? "?"}s`;
+    const m = g.match;
+    if (m && m.matched) {
+      const shift = Math.hypot(...m.shift_m) * 100;
+      text += ` · position corrected by ${shift.toFixed(1)} cm, ${m.turn_deg}°`;
+    } else if (m) text += ` · ${m.reason}`;
+  }
   $("goal").textContent = text;
+  $("mapInfo").textContent = g.kind === "scan" ? text : $("mapInfo").textContent;
+}
+
+// ---------------------------------------------------------------- map
+//
+// Top-down grid from the server: robot's starting direction (map heading
+// 0, +x) points up, +y (left) points left.
+
+const mapCanvas = $("map");
+const mapCtx = mapCanvas.getContext("2d");
+const mapImg = document.createElement("canvas");
+let mapMsg = null;
+let pose = { x: 0, y: 0, heading: 0 };
+let mapBounds = null; // known area, in offscreen pixels
+
+function cssColor(name) {
+  const c = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const n = parseInt(c.slice(1), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function updateMap(msg) {
+  mapMsg = msg;
+  pose = msg.pose;
+  const n = msg.size;
+  const bytes = Uint8Array.from(atob(msg.data), (c) => c.charCodeAt(0));
+  mapImg.width = mapImg.height = n;
+  const mctx = mapImg.getContext("2d");
+  const image = mctx.createImageData(n, n);
+  const free = cssColor("--map-free"), occ = cssColor("--map-occ");
+  let minU = n, maxU = -1, minV = n, maxV = -1;
+  for (let i = 0; i < n; i++) {       // row: y
+    for (let j = 0; j < n; j++) {     // column: x
+      const v = bytes[i * n + j];
+      if (v > 112 && v < 144) continue;  // unknown: transparent
+      const u = n - 1 - i, w = n - 1 - j;  // screen: x up, y left
+      const k = (w * n + u) * 4;
+      // Strength of the evidence sets the opacity.
+      const sure = Math.min(1, Math.abs(v - 128) / 90);
+      image.data.set([...(v >= 144 ? occ : free), Math.round(80 + 175 * sure)], k);
+      minU = Math.min(minU, u); maxU = Math.max(maxU, u);
+      minV = Math.min(minV, w); maxV = Math.max(maxV, w);
+    }
+  }
+  mctx.putImageData(image, 0, 0);
+  mapBounds = maxU >= 0 ? { minU, maxU, minV, maxV } : null;
+  $("mapInfo").textContent ||= `${msg.scans} scans`;
+  drawMap();
+}
+
+function drawMap() {
+  if (!mapMsg) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = mapCanvas.clientWidth, h = mapCanvas.clientHeight;
+  if (mapCanvas.width !== Math.round(w * dpr)) {
+    mapCanvas.width = Math.round(w * dpr);
+    mapCanvas.height = Math.round(h * dpr);
+  }
+  const n = mapMsg.size, cell = mapMsg.cell_m;
+  const toPx = (x, y) => [n / 2 - y / cell, n / 2 - x / cell];  // offscreen px
+  const [ru, rv] = toPx(pose.x, pose.y);
+
+  // Fit the known area and the robot, at least 2 m across.
+  let b = mapBounds || { minU: ru, maxU: ru, minV: rv, maxV: rv };
+  let minU = Math.min(b.minU, ru) - 8, maxU = Math.max(b.maxU, ru) + 8;
+  let minV = Math.min(b.minV, rv) - 8, maxV = Math.max(b.maxV, rv) + 8;
+  const minSpan = 2 / cell;
+  const scale = Math.min(w / Math.max(maxU - minU, minSpan), h / Math.max(maxV - minV, minSpan));
+  const cu = (minU + maxU) / 2, cv = (minV + maxV) / 2;
+  const sx = (u) => w / 2 + (u - cu) * scale, sy = (v) => h / 2 + (v - cv) * scale;
+
+  mapCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  mapCtx.clearRect(0, 0, w, h);
+
+  // 50 cm grid.
+  mapCtx.strokeStyle = "rgba(128,128,128,0.18)";
+  mapCtx.lineWidth = 1;
+  const step = 0.5 / cell;
+  mapCtx.beginPath();
+  for (let u = n / 2 + Math.ceil((minU - n / 2 - 40) / step) * step; u < maxU + 40; u += step) {
+    mapCtx.moveTo(sx(u), 0); mapCtx.lineTo(sx(u), h);
+  }
+  for (let v = n / 2 + Math.ceil((minV - n / 2 - 40) / step) * step; v < maxV + 40; v += step) {
+    mapCtx.moveTo(0, sy(v)); mapCtx.lineTo(w, sy(v));
+  }
+  mapCtx.stroke();
+
+  mapCtx.imageSmoothingEnabled = false;
+  mapCtx.drawImage(mapImg, sx(0), sy(0), n * scale, n * scale);
+
+  // Robot: ToF field of view, then the body (~16 cm) with its heading.
+  const [px, py] = [sx(ru), sy(rv)];
+  const a = (pose.heading * Math.PI) / 180;  // CCW from up
+  const dir = (ang, len) => [px - Math.sin(ang) * len, py - Math.cos(ang) * len];
+  const fov = (22.5 * Math.PI) / 180, reach = 0.6 / cell * scale;
+  mapCtx.fillStyle = "rgba(47,111,223,0.12)";
+  mapCtx.beginPath();
+  mapCtx.moveTo(px, py);
+  mapCtx.lineTo(...dir(a - fov, reach));
+  mapCtx.lineTo(...dir(a + fov, reach));
+  mapCtx.closePath();
+  mapCtx.fill();
+  const r = (0.08 / cell) * scale;
+  mapCtx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--accent");
+  mapCtx.beginPath();
+  mapCtx.moveTo(...dir(a, r * 1.4));
+  mapCtx.lineTo(...dir(a + 2.5, r));
+  mapCtx.lineTo(...dir(a - 2.5, r));
+  mapCtx.closePath();
+  mapCtx.fill();
+
+  $("mapScale").textContent = "grid 50 cm";
+}
+window.addEventListener("resize", drawMap);
+
+$("scan").addEventListener("click", () => {
+  send({ type: "scan" });
+  $("goal").textContent = "scanning…";
+  $("mapInfo").textContent = "scanning…";
+});
+$("mapReset").addEventListener("click", () => {
+  send({ type: "map_reset" });
+  $("mapInfo").textContent = "";
+});
+for (const b of document.querySelectorAll("[data-straight]")) {
+  b.addEventListener("click", () => {
+    send({ type: "straight", distance: Number(b.dataset.straight) });
+    $("goal").textContent = "driving…";
+  });
 }
 
 $("power").addEventListener("input", () => {

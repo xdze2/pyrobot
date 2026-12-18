@@ -58,4 +58,22 @@ class Config:
     # The sensor sits ~11 cm above the ground, so its lowest rows see the
     # floor. Floor distance per row (0 = sees no floor), measured on a flat
     # floor; a reading at >= 85% of it is floor, not an obstacle.
-    tof_floor_mm: tuple[int, ...] = (0, 0, 0, 0, 0, 0, 490, 350)
+    # Re-measured after raising the rear skid (robot ~level, IMU tilt 3 deg):
+    # only row 7 reaches the floor, and on the shiny laminate it is often
+    # invalid (the beam glances off).
+    tof_floor_mm: tuple[int, ...] = (0, 0, 0, 0, 0, 0, 0, 270)
+    tof_hfov_deg: float = 45.0  # horizontal field of view, 8 columns
+
+    # --- Map (occupancy grid from ToF scans, see mapping.py).
+    map_cell_m: float = 0.025
+    map_size_cells: int = 320  # 8 m x 8 m, robot starts in the middle
+    # ToF rows used for obstacles: near the horizon. Rows 6-7 see the floor
+    # (or, on a shiny floor, nothing); row 0-1 mostly see high up.
+    map_rows: tuple[int, ...] = (2, 3, 4, 5)
+    map_max_range_m: float = 2.0  # farther readings are too coarse to map
+    # ToF position ahead of the wheel axis (the spin centre). From photos:
+    # the sensor bracket is almost above the axle. To measure.
+    tof_offset_m: float = 0.02
+    # Scan: stops relative to the start heading (degrees, CCW positive).
+    # On the cable: half a turn. On battery: 0, 30, ..., 330.
+    scan_offsets_deg: tuple[float, ...] = (-90, -60, -30, 0, 30, 60, 90)

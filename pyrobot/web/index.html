@@ -26,6 +26,20 @@
       </div>
     </section>
 
+    <section class="mapbox">
+      <div class="maphead">
+        <h2>map</h2>
+        <button id="scan" title="turn in steps and add what the distance sensor sees">scan</button>
+        <button data-straight="0.2" title="drive 20 cm forward, holding the heading">▲ 20 cm</button>
+        <button data-straight="-0.2" title="drive 20 cm back, holding the heading">▼ 20 cm</button>
+        <button id="mapReset" class="quiet" title="forget the map; the robot is back at the centre">reset</button>
+        <span id="mapInfo" class="mapinfo"></span>
+      </div>
+      <canvas id="map"></canvas>
+      <div class="maplegend"><i class="free"></i>free <i class="occ"></i>obstacle
+        <i class="unk"></i>unknown <span id="mapScale"></span></div>
+    </section>
+
     <aside class="panel">
       <div class="pad" id="pad">
         <span></span>
