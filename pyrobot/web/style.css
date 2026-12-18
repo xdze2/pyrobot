@@ -8,7 +8,10 @@
   --danger: #d6453d;
   --ok: #2f9e5b;
   --map-free: #ffffff;
+  --map-unknown: #c9cbc4;
+  --map-hatch: rgba(0, 0, 0, 0.06);
   --map-occ: #2a2d33;
+  --map-cover: #c9b6ee;
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
@@ -21,8 +24,11 @@
     --accent: #6a9bff;
     --danger: #f0685f;
     --ok: #4cc27f;
-    --map-free: #2c3036;
+    --map-free: #4a515b;
+    --map-unknown: #101214;
+    --map-hatch: rgba(255, 255, 255, 0.05);
     --map-occ: #e8e9ea;
+    --map-cover: #5a4a80;
   }
 }
 
@@ -179,11 +185,17 @@ kbd {
 .maphead button#scan { background: var(--accent); border-color: var(--accent); color: #fff; }
 .maphead button.quiet { color: var(--muted); }
 .mapinfo { margin-left: auto; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-#map { width: 100%; flex: 1; min-height: 0; display: block; border-radius: 6px; background: var(--bg); }
+/* Unknown = what shows through the canvas: darker grey, hatched. */
+#map, .maplegend i.unk {
+  background-color: var(--map-unknown);
+  background-image: repeating-linear-gradient(45deg, var(--map-hatch) 0 2px, transparent 2px 7px);
+}
+#map { width: 100%; flex: 1; min-height: 0; display: block; border-radius: 6px; }
 .maplegend { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; color: var(--muted); }
 .maplegend i { width: 12px; height: 12px; border-radius: 3px; border: 1px solid var(--border); display: inline-block; }
 .maplegend i.free { background: var(--map-free); }
 .maplegend i.occ { background: var(--map-occ); margin-left: 8px; }
-.maplegend i.unk { background: var(--bg); margin-left: 8px; }
+.maplegend i.unk { margin-left: 8px; }
+.maplegend i.cover { background: var(--map-cover); margin-left: 8px; }
 .maplegend i.mark { background: #1f9d5c; border-color: #1f9d5c; margin-left: 8px; }
 .maplegend span { margin-left: auto; }

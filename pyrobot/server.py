@@ -293,7 +293,12 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                     "config": {
                         "camera_size": cfg.camera_size,
                         "tof_fov_in_camera": cfg.tof_fov_in_camera,
-                        "tof_floor_mm": cfg.tof_floor_mm,
+                        "tof_geometry": {
+                            "height_m": cfg.tof_height_m,
+                            "pitch_deg": cfg.tof_pitch_deg,
+                            "fov_deg": cfg.tof_hfov_deg,
+                            "floor_tolerance_m": cfg.floor_tolerance_m,
+                        },
                         "command_timeout_s": cfg.command_timeout_s,
                         "max_power": cfg.max_power,
                     },

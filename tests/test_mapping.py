@@ -6,7 +6,7 @@ import pytest
 
 from pyrobot.config import Config
 from pyrobot.control import Scan
-from pyrobot.mapping import Mapper, Pose, median_frame, reading_rays
+from pyrobot.mapping import Mapper, Pose, analyse_reading, median_frame, reading_rays, zone_angles
 
 # A room: walls of a box, plus a box-shaped obstacle (x0, y0, x1, y1).
 ROOM = (-1.0, -1.2, 1.6, 1.0)
@@ -31,16 +31,36 @@ def ray_to_box(ox, oy, a, box, inside):
     return best
 
 
-def fake_reading(pose: Pose, cfg: Config) -> tuple[list[int], list[bool]]:
-    """ToF frame at `pose`: the map rows see the walls, the others nothing."""
+def fake_reading(pose: Pose, cfg: Config, overhang=None, bar=None) -> tuple[list[int], list[bool]]:
+    """ToF frame at `pose` from 3D geometry: floor, walls (ROOM, BOX),
+    optionally a bed-like overhang (x0, y0, x1, y1, height) and a low
+    horizontal bar (x, height) across the room."""
+    from pyrobot.mapping import zone_angles
+
     a0 = math.radians(pose.heading)
     sx = pose.x + cfg.tof_offset_m * math.cos(a0)
     sy = pose.y + cfg.tof_offset_m * math.sin(a0)
+    h = cfg.tof_height_m
     distance, valid = [0] * 64, [False] * 64
-    for col in range(8):
-        a = math.radians(pose.heading + (3.5 - col) * cfg.tof_hfov_deg / 8 + cfg.tof_yaw_deg)
-        d = min(ray_to_box(sx, sy, a, ROOM, True), ray_to_box(sx, sy, a, BOX, False))
-        for row in cfg.map_rows:
+    for row in range(8):
+        for col in range(8):
+            bearing, elev = zone_angles(cfg, row, col)
+            a, e = math.radians(pose.heading + bearing), math.radians(elev)
+            walls = min(ray_to_box(sx, sy, a, ROOM, True), ray_to_box(sx, sy, a, BOX, False))
+            d = walls / math.cos(e)
+            if e < 0:
+                d = min(d, h / math.sin(-e))  # the floor
+            if overhang and e > 0:
+                x0, y0, x1, y1, height = overhang
+                t = (height - h) / math.sin(e)  # along the beam
+                px, py = sx + t * math.cos(e) * math.cos(a), sy + t * math.cos(e) * math.sin(a)
+                if t < d and x0 <= px <= x1 and y0 <= py <= y1:
+                    d = t
+            if bar and abs(math.cos(a)) > 1e-6:
+                bx, height = bar
+                t = (bx - sx) / (math.cos(a) * math.cos(e))
+                if 0 < t < d and abs(h + t * math.sin(e) - height) < 0.015:
+                    d = t
             if d < 4.0:
                 distance[row * 8 + col] = int(d * 1000)
                 valid[row * 8 + col] = True
@@ -64,18 +84,59 @@ def occupied_near(mapper: Mapper, x: float, y: float, r=0.05) -> bool:
     return bool((patch > 0.5).any())
 
 
-def test_reading_rays_skip_floor_and_far():
+def zone_distance_for_height(cfg, row, z):
+    """Distance at which a zone's beam is at height z."""
+    from pyrobot.mapping import zone_angles
+
+    e = math.radians(zone_angles(cfg, row, 0)[1])
+    return (z - cfg.tof_height_m) / math.sin(e)
+
+
+def test_reading_classifies_by_height():
     cfg = Config()
     distance, valid = [0] * 64, [False] * 64
-    distance[3 * 8 + 0], valid[3 * 8 + 0] = 800, True  # column 0: 0.8 m
-    distance[5 * 8 + 0], valid[5 * 8 + 0] = 600, True  # nearer, same column
-    distance[3 * 8 + 7], valid[3 * 8 + 7] = 3500, True  # too far: free only
-    distance[6 * 8 + 4], valid[6 * 8 + 4] = 480, True  # floor row: not used
-    rays = reading_rays(distance, valid, cfg)
-    assert len(rays) == 2
-    assert rays[0].range == pytest.approx(0.6) and rays[0].hit
-    assert rays[0].bearing == pytest.approx(3.5 * cfg.tof_hfov_deg / 8 + cfg.tof_yaw_deg)  # left
-    assert rays[1].range == cfg.map_max_range_m and not rays[1].hit
+
+    def put(row, col, d):
+        distance[row * 8 + col], valid[row * 8 + col] = int(d * 1000), True
+
+    # Column 0: an obstacle 8 cm high, seen by row 4 (slightly downward).
+    put(4, 0, 0.6)
+    # Column 3: only the floor (row 7): free up to it, no obstacle.
+    put(7, 3, zone_distance_for_height(cfg, 7, 0.0))
+    # Column 5: something at 30 cm height (row 0): overhead, not an obstacle.
+    put(0, 5, zone_distance_for_height(cfg, 0, 0.30))
+    # Column 7: nothing within range at the horizon.
+    put(4, 7, 3.5)
+    reading = analyse_reading(distance, valid, cfg)
+    by_bearing = {round(r.bearing, 1): r for r in reading.rays}
+    b0 = round(zone_angles(cfg, 0, 0)[0], 1)
+    assert by_bearing[b0].hit and by_bearing[b0].range == pytest.approx(0.6, abs=0.01)
+    floor_ray = by_bearing[round(zone_angles(cfg, 0, 3)[0], 1)]
+    assert not floor_ray.hit
+    assert floor_ray.range == pytest.approx(cfg.tof_height_m / math.tan(math.radians(-zone_angles(cfg, 7, 0)[1])), abs=0.01)
+    assert [round(b, 1) for b, _, _ in reading.overhead] == [round(zone_angles(cfg, 0, 5)[0], 1)]
+    far = by_bearing[round(zone_angles(cfg, 0, 7)[0], 1)]
+    assert not far.hit and far.range == pytest.approx(cfg.map_max_range_m, abs=0.01)
+
+
+def test_robot_sees_under_a_bed_but_not_under_a_low_bar():
+    cfg = Config()
+    # A bed: underside 30 cm high from x = 0.6 m on, over the whole width.
+    bed = (0.6, -1.2, 1.6, 1.0, 0.30)
+    mapper = Mapper(cfg)
+    mapper.add_frame(*fake_reading(Pose(), cfg, overhang=bed), 0.0, weight=1.0)
+    assert occupied_near(mapper, 1.6, 0.0)  # the wall behind, seen under the bed
+    assert not occupied_near(mapper, 0.8, 0.0, r=0.02)  # under the bed: not an obstacle
+    # ... but covered, as an area under the bed's edge.
+    g = mapper.grid
+    c = g.to_cells(np.array([[0.9, 0.0]]))[0]
+    assert g.overhead[c[1], c[0]] > 0
+    c = g.to_cells(np.array([[0.3, 0.0]]))[0]
+    assert g.overhead[c[1], c[0]] == 0  # before the bed
+    # A bar 12 cm high at x = 0.5 m: lower than the robot, an obstacle.
+    mapper = Mapper(cfg)
+    mapper.add_frame(*fake_reading(Pose(), cfg, bar=(0.5, 0.12)), 0.0, weight=1.0)
+    assert occupied_near(mapper, 0.5, 0.0)
 
 
 def test_far_reading_marks_free_space_only():

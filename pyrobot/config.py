@@ -56,24 +56,23 @@ class Config:
     # 44.2 deg field (bottle sweep, scratch test) in the calibrated camera
     # (64.8 x 50.9 deg): tan(22.1°) / tan(32.4°), tan(22.1°) / tan(25.45°).
     tof_fov_in_camera: tuple[float, float] = (0.640, 0.854)
-    # The sensor sits ~11 cm above the ground, so its lowest rows see the
-    # floor. Floor distance per row (0 = sees no floor), measured on a flat
-    # floor; a reading at >= 85% of it is floor, not an obstacle.
-    # Re-measured after raising the rear skid (robot ~level, IMU tilt 3 deg):
-    # rows 6-7 reach the floor; on the shiny laminate they are often invalid
-    # or see past it (the beam glances off).
-    tof_floor_mm: tuple[int, ...] = (0, 0, 0, 0, 0, 0, 380, 270)
     # Measured by turning past a bottle: field of view 44.2 deg (datasheet
-    # 45), centre 0.6 deg right of the camera's (CCW positive: -0.6).
+    # 45), centre 0.6 deg right of the camera's (CCW positive: -0.6). The
+    # field is square: the same 44.2 deg vertically.
     tof_hfov_deg: float = 44.2
     tof_yaw_deg: float = -0.6
+    # Each zone's hit is placed in 3D (see mapping.py) to tell floor,
+    # obstacles and overhead things (under a bed) apart.
+    tof_height_m: float = 0.085  # measured: the sensor window above the floor
+    # Up is positive. Fitted on floor readings (row 7 ~27 cm, row 6 ~38-44
+    # cm), with the rear skid raised.
+    tof_pitch_deg: float = 1.0
+    robot_clearance_m: float = 0.14  # measured, generous: the robot's height
+    floor_tolerance_m: float = 0.03  # a hit within this of the floor is floor
 
     # --- Map (occupancy grid from ToF scans, see mapping.py).
     map_cell_m: float = 0.025
     map_size_cells: int = 320  # 8 m x 8 m, robot starts in the middle
-    # ToF rows used for obstacles: near the horizon. Rows 6-7 see the floor
-    # (or, on a shiny floor, nothing); row 0-1 mostly see high up.
-    map_rows: tuple[int, ...] = (2, 3, 4, 5)
     map_max_range_m: float = 2.0  # farther readings are too coarse to map
     # ToF position ahead of the wheel axis (the spin centre). From photos:
     # the sensor bracket is almost above the axle. To measure.

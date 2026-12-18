@@ -70,9 +70,14 @@ const invalidCount = new Array(64).fill(0);
 let haveTof = false;
 
 function isFloor(i) {
-  // Low rows see the floor; only readings closer than it are obstacles.
-  const floor = (config.tof_floor_mm || [])[Math.floor(i / 8)];
-  return Boolean(floor) && smooth[i] >= 0.85 * floor;
+  // Height of the hit above the floor, from the zone's elevation (same
+  // geometry as the map, see mapping.py): the floor is not an obstacle.
+  const g = config.tof_geometry;
+  if (!g || smooth[i] === null) return false;
+  const row = Math.floor(i / 8);
+  const elev = ((3.5 - row) * g.fov_deg / 8 + g.pitch_deg) * Math.PI / 180;
+  const z = g.height_m + (smooth[i] / 1000) * Math.sin(elev);
+  return Math.abs(z) <= g.floor_tolerance_m;
 }
 
 function updateTof(msg) {
@@ -370,17 +375,23 @@ function updateMap(msg) {
   mapImg.width = mapImg.height = n;
   const mctx = mapImg.getContext("2d");
   const image = mctx.createImageData(n, n);
-  const free = cssColor("--map-free"), occ = cssColor("--map-occ");
+  const free = cssColor("--map-free"), occ = cssColor("--map-occ"), cover = cssColor("--map-cover");
+  // Covered cells (something above the robot, e.g. under a bed): bits.
+  const bits = msg.overhead ? Uint8Array.from(atob(msg.overhead), (c) => c.charCodeAt(0)) : null;
+  const covered = (k) => bits && (bits[k >> 3] >> (7 - (k & 7))) & 1;
   let minU = n, maxU = -1, minV = n, maxV = -1;
   for (let i = 0; i < n; i++) {       // row: y
     for (let j = 0; j < n; j++) {     // column: x
       const v = bytes[i * n + j];
-      if (v > 112 && v < 144) continue;  // unknown: transparent
+      const under = covered(i * n + j);
+      if (v > 112 && v < 144 && !under) continue;  // unknown: transparent
       const u = n - 1 - i, w = n - 1 - j;  // screen: x up, y left
       const k = (w * n + u) * 4;
       // Strength of the evidence sets the opacity.
       const sure = Math.min(1, Math.abs(v - 128) / 90);
-      image.data.set([...(v >= 144 ? occ : free), Math.round(80 + 175 * sure)], k);
+      if (v >= 144) image.data.set([...occ, Math.round(150 + 105 * sure)], k);
+      else if (under) image.data.set([...cover, 200], k);
+      else image.data.set([...free, Math.round(150 + 105 * sure)], k);
       minU = Math.min(minU, u); maxU = Math.max(maxU, u);
       minV = Math.min(minV, w); maxV = Math.max(maxV, w);
     }
@@ -421,7 +432,7 @@ function drawMap() {
   mapCtx.clearRect(0, 0, w, h);
 
   // 50 cm grid.
-  mapCtx.strokeStyle = "rgba(128,128,128,0.18)";
+  mapCtx.strokeStyle = "rgba(128,128,128,0.35)";
   mapCtx.lineWidth = 1;
   const step = 0.5 / cell;
   mapCtx.beginPath();

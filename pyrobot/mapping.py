@@ -44,35 +44,95 @@ class Pose:
 @dataclass
 class Ray:
     bearing: float  # deg, relative to the robot heading, CCW (left) positive
-    range: float  # m, from the sensor
-    hit: bool = True  # False: nothing within range, only free space
+    range: float  # m, horizontal, from the sensor
+    hit: bool = True  # False: no obstacle, only free space up to `range`
 
 
-def reading_rays(distance, valid, cfg: Config) -> list[Ray]:
-    """The 8 rays of one ToF frame: nearest obstacle in each column."""
-    rays = []
-    col_width = cfg.tof_hfov_deg / 8
+@dataclass
+class Reading:
+    rays: list[Ray]
+    # Covered stretches, something above the robot (under a bed, a table):
+    # (bearing, from, to), horizontal metres from the sensor.
+    overhead: list[tuple[float, float, float]]
+
+
+def zone_angles(cfg: Config, row: int, col: int) -> tuple[float, float]:
+    """(bearing, elevation) of a zone's centre, degrees. Row 0 is the top
+    of the image, column 0 its left (positive, CCW bearing)."""
+    width = cfg.tof_hfov_deg / 8
+    return (3.5 - col) * width + cfg.tof_yaw_deg, (3.5 - row) * width + cfg.tof_pitch_deg
+
+
+def analyse_reading(distance, valid, cfg: Config) -> Reading:
+    """Sort each zone's hit by its height above the floor:
+
+    - floor (within floor_tolerance_m): free space up to it;
+    - obstacle (above the floor, up to the robot's height plus a margin),
+      or below the floor level: the beam glanced off a shiny floor and hit
+      something farther, which is low;
+    - overhead (above the robot): it can drive under; drawn separately.
+
+    Free space only counts where the beam stays within the robot's height
+    band, so a beam rising under a bed does not clear the floor beyond.
+    Each column gives one ray: its nearest obstacle, or else its longest
+    free stretch.
+    """
+    top = cfg.robot_clearance_m + 0.02
+    rays, overhead = [], []
     for col in range(8):
-        best, far = None, False
-        for row in cfg.map_rows:
+        nearest = None  # horizontal distance of the nearest obstacle
+        free = 0.0
+        high = []
+        bearing = 0.0
+        for row in range(8):
             i = row * 8 + col
             if not valid[i]:
                 continue
-            floor = cfg.tof_floor_mm[row]
-            if floor and distance[i] >= 0.85 * floor:
-                continue  # the floor, not an obstacle
-            d = distance[i] / 1000
-            if d > cfg.map_max_range_m:
-                far = True
-            elif d > 0.03 and (best is None or d < best):
-                best = d
-        # Column 0 is on the left of the image: positive (CCW) bearing.
-        bearing = (3.5 - col) * col_width + cfg.tof_yaw_deg
-        if best is not None:
-            rays.append(Ray(bearing, best))
-        elif far:  # an obstacle farther away: free up to the range limit
-            rays.append(Ray(bearing, cfg.map_max_range_m, hit=False))
-    return rays
+            bearing, elev = zone_angles(cfg, row, col)
+            e = math.radians(elev)
+            d = min(distance[i] / 1000, cfg.map_max_range_m / max(0.2, math.cos(e)))
+            far = distance[i] / 1000 > cfg.map_max_range_m
+            horizontal = d * math.cos(e)
+            z = cfg.tof_height_m + d * math.sin(e)
+            if far:
+                kind = "free"
+            elif abs(z) <= cfg.floor_tolerance_m:
+                kind = "free"  # the floor
+            elif z > top:
+                kind = "overhead"
+            else:
+                kind = "obstacle"
+            if kind == "obstacle":
+                if nearest is None or horizontal < nearest:
+                    nearest = horizontal
+                continue
+            if kind == "overhead":
+                high.append(horizontal)
+            # Free up to where the beam leaves the robot's height band:
+            # rising above it, or reaching the floor.
+            if e > 1e-6:
+                horizontal = min(horizontal, (top - cfg.tof_height_m) / math.tan(e))
+            elif e < -1e-6:
+                horizontal = min(horizontal, cfg.tof_height_m / math.tan(-e))
+            free = max(free, horizontal)
+        bearing = zone_angles(cfg, 0, col)[0]
+        if nearest is not None:
+            rays.append(Ray(bearing, nearest))
+        elif free > 0.05:
+            rays.append(Ray(bearing, min(free, cfg.map_max_range_m), hit=False))
+        # Overhead hits at a wall's distance are just the wall's top.
+        high = [h for h in high if nearest is None or h < nearest - 0.10]
+        if high:
+            # The underside is a surface: covered from its first hit to the
+            # obstacle under it (or its last hit).
+            end = nearest if nearest is not None else max(high)
+            overhead.append((bearing, min(high), max(end, min(high) + 0.05)))
+    return Reading(rays, overhead)
+
+
+def reading_rays(distance, valid, cfg: Config) -> list[Ray]:
+    """The 8 rays of one ToF frame (see analyse_reading)."""
+    return analyse_reading(distance, valid, cfg).rays
 
 
 def median_frame(frames: list[dict]) -> tuple[list[int], list[bool]]:
@@ -93,6 +153,8 @@ class OccupancyGrid:
         self.cell = cfg.map_cell_m
         self.size = cfg.map_size_cells
         self.logodds = np.zeros((self.size, self.size), np.float32)
+        # Evidence of something above the robot (it can drive under).
+        self.overhead = np.zeros((self.size, self.size), np.float32)
 
     def to_cells(self, xy: np.ndarray) -> np.ndarray:
         """World points (N, 2) -> integer (col, row), origin in the middle."""
@@ -104,6 +166,23 @@ class OccupancyGrid:
     @property
     def occupied_cells(self) -> int:
         return int(np.count_nonzero(self.logodds > 0.5))
+
+    def add_overhead(self, pose: Pose, stretches: list[tuple[float, float, float]], weight=1.0) -> None:
+        if not stretches:
+            return
+        sensor = self.sensor_position(pose)
+        width = self.cfg.tof_hfov_deg / 8
+        pts = []
+        for bearing, start, end in stretches:
+            steps = np.arange(start, end, self.cell / 2)
+            for k in range(7):  # fill the column's wedge
+                a = math.radians(pose.heading + bearing + width * (k / 6 - 0.5))
+                pts.append(sensor + steps[:, None] * np.array([math.cos(a), math.sin(a)]))
+        cells = self._unique(np.concatenate(pts))
+        if len(cells):
+            self.overhead[cells[:, 1], cells[:, 0]] = np.minimum(
+                LIMIT, self.overhead[cells[:, 1], cells[:, 0]] + weight
+            )
 
     def integrate(self, pose: Pose, rays: list[Ray], weight: float = 1.0) -> None:
         sensor = self.sensor_position(pose)
@@ -203,6 +282,10 @@ class OccupancyGrid:
         img = np.round(128 + self.logodds * (127 / LIMIT)).astype(np.uint8)
         return base64.b64encode(img.tobytes()).decode()
 
+    def encode_overhead(self) -> str:
+        """Covered cells as bits (numpy packbits, same order), base64."""
+        return base64.b64encode(np.packbits(self.overhead >= 0.5).tobytes()).decode()
+
 
 class Mapper:
     """The map and the robot's position on it."""
@@ -248,9 +331,10 @@ class Mapper:
 
     def add_frame(self, distance, valid, imu_heading: float, weight: float) -> None:
         """One ToF frame from the current pose (no matching)."""
-        rays = reading_rays(distance, valid, self.cfg)
-        if rays:
-            self.grid.integrate(self.pose(imu_heading), rays, weight)
+        reading = analyse_reading(distance, valid, self.cfg)
+        if reading.rays or reading.overhead:
+            self.grid.integrate(self.pose(imu_heading), reading.rays, weight)
+            self.grid.add_overhead(self.pose(imu_heading), reading.overhead, weight)
             self.dirty = True
 
     def moved(self, distance: float, imu_heading: float) -> None:
@@ -283,7 +367,9 @@ class Mapper:
             else:
                 stats = stats | {"matched": False, "reason": "weak match, kept dead reckoning"}
         for h, distance, valid in readings:
-            self.grid.integrate(self.pose(h), reading_rays(distance, valid, self.cfg))
+            reading = analyse_reading(distance, valid, self.cfg)
+            self.grid.integrate(self.pose(h), reading.rays)
+            self.grid.add_overhead(self.pose(h), reading.overhead)
         self.scans += 1
         self.last_match = stats
         self.dirty = True
@@ -315,6 +401,7 @@ class Mapper:
             "cell_m": self.grid.cell,
             "size": self.grid.size,
             "data": self.grid.encode(),
+            "overhead": self.grid.encode_overhead(),
             "pose": self.pose(imu_heading).as_dict(),
             "scans": self.scans,
             "match": self.last_match,
