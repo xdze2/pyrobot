@@ -1,3 +1,4 @@
+import json
 import math
 
 import numpy as np
@@ -235,3 +236,62 @@ def test_robot_records_when_it_stopped():
     now[0] = 11.0
     robot.stop()
     assert robot.stopped_since == 11.0
+
+
+def test_odometry_follows_the_wheel_powers():
+    cfg = Config()
+    mapper = Mapper(cfg)
+    for _ in range(50):  # 1 s at the cruising power, heading 90 (+y)
+        mapper.odometry(0.45, 0.45, 90.0, 0.02)
+    assert mapper.x == pytest.approx(0.0, abs=1e-9)
+    assert mapper.y == pytest.approx(0.24 * (0.45 - 0.20))  # same model as Straight
+    y = mapper.y
+    for _ in range(50):  # spin in place: no translation
+        mapper.odometry(-0.5, 0.5, 90.0, 0.02)
+    for _ in range(50):  # inside the dead zone: the robot does not move
+        mapper.odometry(0.15, 0.15, 90.0, 0.02)
+    assert mapper.y == pytest.approx(y)
+    for _ in range(50):  # backward
+        mapper.odometry(-0.45, -0.45, 90.0, 0.02)
+    assert mapper.y == pytest.approx(0.0, abs=1e-9)
+
+
+def test_frames_add_weaker_evidence():
+    cfg = Config()
+    strong, weak = Mapper(cfg), Mapper(cfg)
+    distance, valid = fake_reading(Pose(), cfg)
+    strong.grid.integrate(Pose(), reading_rays(distance, valid, cfg))
+    weak.add_frame(distance, valid, 0.0, weight=0.2)
+    assert weak.dirty
+    assert weak.grid.logodds.max() == pytest.approx(0.2 * strong.grid.logodds.max())
+
+
+def test_manual_driving_moves_the_robot_on_the_map():
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from pyrobot.hardware import create_hardware
+    from pyrobot.server import create_app
+
+    cfg = Config()
+    app = create_app(cfg, create_hardware(cfg, sim=True))
+    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+        for _ in range(15):  # 1.5 s forward, repeated like the page does
+            ws.send_json({"type": "drive", "speed": 0.6, "turn": 0})
+            time.sleep(0.1)
+        ws.send_json({"type": "stop"})
+        time.sleep(0.3)
+        pose, moving = None, False
+        for _ in range(500):
+            raw = ws.receive()
+            if raw.get("text") is None:
+                continue  # camera frame
+            msg = json.loads(raw["text"])
+            if msg.get("type") == "state":
+                moving = moving or msg["left"] != 0
+                if moving and msg["left"] == 0 and msg["right"] == 0:
+                    pose = msg["pose"]  # first state after the stop
+                    break
+    # 0.6 x 0.8 max power = 0.48 -> ~0.067 m/s for ~1.5 s
+    assert pose is not None and 0.07 < pose["x"] < 0.13

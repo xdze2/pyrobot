@@ -5,10 +5,15 @@ is occupied, > 0 obstacle, < 0 free, 0 unknown. A scan is a set of ToF
 readings taken at stops while turning in place; each of the 8 columns of a
 reading becomes a ray: free cells along it, an obstacle at its end.
 
-The robot's position comes from dead reckoning (the straight drive's
-distance estimate, ±6 %). Before adding a scan, it is matched against the
-map built so far (search for the small shift that lines the new hits up
-with the known obstacles), which corrects that drift.
+The robot's position comes from dead reckoning: the gyro heading, and the
+speed from the wheel powers (the model measured for straight drives,
+±6 %), whatever drives the wheels. Before adding a scan, it is matched
+against the map built so far (search for the small shift that lines the
+new hits up with the known obstacles), which corrects that drift.
+
+Between scans, single ToF frames are added too, with less weight: once
+per stop when standing still, and a few times a second while driving
+(the position is then only estimated).
 
 Frames: x forward at the map's heading 0, y to the left, heading CCW (deg).
 """
@@ -100,7 +105,7 @@ class OccupancyGrid:
     def occupied_cells(self) -> int:
         return int(np.count_nonzero(self.logodds > 0.5))
 
-    def integrate(self, pose: Pose, rays: list[Ray]) -> None:
+    def integrate(self, pose: Pose, rays: list[Ray], weight: float = 1.0) -> None:
         sensor = self.sensor_position(pose)
         # A column is ~5.6 deg wide: 7 sub-rays fill the wedge.
         width = self.cfg.tof_hfov_deg / 8
@@ -123,7 +128,7 @@ class OccupancyGrid:
         free_cells = np.array([c for c in free_cells if tuple(c) not in hit_set]).reshape(-1, 2)
         for cells, delta in ((free_cells, MISS), (hit_cells, HIT)):
             if len(cells):
-                self.logodds[cells[:, 1], cells[:, 0]] += delta
+                self.logodds[cells[:, 1], cells[:, 0]] += delta * weight
         np.clip(self.logodds, -LIMIT, LIMIT, out=self.logodds)
 
     def _unique(self, xy: np.ndarray) -> np.ndarray:
@@ -218,6 +223,7 @@ class Mapper:
         self.scans = 0
         self.last_match: dict | None = None
         self.landmarks: dict[int, "Landmark"] = {}
+        self.dirty = False  # grid changed since the last map message
 
     def pose(self, imu_heading: float) -> Pose:
         return Pose(self.x, self.y, imu_heading + self.heading_offset)
@@ -225,6 +231,27 @@ class Mapper:
     def heading_zeroed(self, old_imu_heading: float) -> None:
         """The IMU heading was reset to 0: keep the map consistent."""
         self.heading_offset += old_imu_heading
+
+    def odometry(self, left: float, right: float, imu_heading: float, dt: float) -> None:
+        """Dead reckoning from the wheel powers over `dt` seconds."""
+        from pyrobot.control import DriveGains
+
+        g = DriveGains()
+
+        def wheel(p: float) -> float:  # m/s, with the dead zone
+            excess = abs(p) - g.dead_zone
+            return math.copysign(excess * g.m_per_s_per_power, p) if excess > 0 else 0.0
+
+        speed = (wheel(left) + wheel(right)) / 2  # spinning in place: 0
+        if speed:
+            self.moved(speed * dt, imu_heading)
+
+    def add_frame(self, distance, valid, imu_heading: float, weight: float) -> None:
+        """One ToF frame from the current pose (no matching)."""
+        rays = reading_rays(distance, valid, self.cfg)
+        if rays:
+            self.grid.integrate(self.pose(imu_heading), rays, weight)
+            self.dirty = True
 
     def moved(self, distance: float, imu_heading: float) -> None:
         """Dead reckoning after a straight drive at `imu_heading`."""
@@ -259,6 +286,7 @@ class Mapper:
             self.grid.integrate(self.pose(h), reading_rays(distance, valid, self.cfg))
         self.scans += 1
         self.last_match = stats
+        self.dirty = True
         return stats
 
     def see_marker(self, marker_id: int, forward: float, right: float, imu_heading: float) -> "Landmark":
@@ -281,6 +309,7 @@ class Mapper:
         return {"type": "landmarks", "landmarks": [m.as_dict() for m in self.landmarks.values()]}
 
     def message(self, imu_heading: float) -> dict:
+        self.dirty = False
         return {
             "type": "map",
             "cell_m": self.grid.cell,

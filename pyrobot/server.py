@@ -125,9 +125,7 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
 
     def on_goal_done(result: dict) -> None:
         goal, goals["active"] = goals["active"], None
-        if isinstance(goal, Straight) and result.get("distance"):
-            mapper.moved(result["distance"], goal.heading)
-        elif isinstance(goal, Scan) and goal.readings:
+        if isinstance(goal, Scan) and goal.readings:
             t0 = time.monotonic()
             result = result | {"match": mapper.add_scan(goal.readings)}
             log.info("scan added in %.0f ms: %s", (time.monotonic() - t0) * 1000, result["match"])
@@ -135,6 +133,42 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
         hub.publish({"type": "goal_done", **result})
 
     robot.on_goal_done = on_goal_done
+
+    async def odometry_loop():
+        """Dead reckoning from the wheel powers, whatever drives them."""
+        period = 1 / cfg.control_rate_hz
+        last = time.monotonic()
+        while True:
+            await asyncio.sleep(period)
+            now = time.monotonic()
+            dt, last = now - last, now
+            if hw.imu and hw.imu.state.calibrated and not robot.handled:
+                mapper.odometry(robot.left, robot.right, hw.imu.state.heading, min(dt, 0.1))
+
+    live = {"stop": None, "t": 0.0}
+
+    def map_frame(frame: dict) -> None:
+        """Single ToF frames between scans: once per stop when still (full
+        trust in the pose), weakly at 5 Hz while moving (estimated pose)."""
+        if not (hw.imu and hw.imu.state.calibrated) or robot.handled:
+            return
+        if isinstance(robot.goal, Scan):
+            return  # the scan adds its own, matched, readings
+        rate, now = abs(hw.imu.state.rate), time.monotonic()
+        heading = hw.imu.state.heading
+        if robot.stopped_since is not None and rate < 3.0:
+            if now - robot.stopped_since > 0.5 and live["stop"] != robot.stopped_since:
+                live["stop"] = robot.stopped_since
+                mapper.add_frame(frame["distance"], frame["valid"], heading, 0.5)
+        elif rate < 30.0 and now - live["t"] >= 0.2:
+            live["t"] = now
+            mapper.add_frame(frame["distance"], frame["valid"], heading, 0.2)
+
+    async def map_loop():
+        while True:
+            await asyncio.sleep(1.0)
+            if mapper.dirty and hub.clients:
+                hub.publish(mapper.message(imu_heading()))
 
     async def marker_loop():
         """Markers in the camera image, for the page; while the robot stands
@@ -215,6 +249,7 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                 recorder.latest_tof = frame
                 if hasattr(robot.goal, "on_tof"):
                     robot.goal.on_tof(frame)
+                map_frame(frame)
                 hub.publish({"type": "tof", **frame})
 
             hw.tof.start(from_thread(on_tof))
@@ -227,6 +262,8 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
             asyncio.create_task(state_loop()),
             asyncio.create_task(recorder.loop()),
             asyncio.create_task(marker_loop()),
+            asyncio.create_task(odometry_loop()),
+            asyncio.create_task(map_loop()),
         ]
         try:
             yield
