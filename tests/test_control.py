@@ -77,11 +77,22 @@ def test_turn_crosses_the_180_boundary():
     assert max(trace) < 195
 
 
-def test_turn_times_out_when_stuck():
-    goal = Turn(target=90.0)
-    t = 0.0
+def test_turn_gives_up_when_stuck():
+    goal = Turn(target=3.0)  # small error: starts near the minimum power
+    t, powers = 0.0, []
     while (out := goal.update(0.0, 0.0, t)) is not None:  # never moves
-        assert out != (0.0, 0.0)
+        powers.append(out[1])
+        t += 0.02
+    assert goal.result["status"] == "stuck"
+    assert 1.4 < goal.result["duration"] < 2.0
+    assert powers[-1] > powers[0]  # pushed harder before giving up
+
+
+def test_turn_times_out_when_too_slow():
+    goal = Turn(target=90.0)
+    t, heading = 0.0, 0.0
+    while goal.update(heading, 5.0, t) is not None:  # crawls at 5 deg/s
+        heading += 5.0 * 0.02
         t += 0.02
     assert goal.result["status"] == "timeout"
 
@@ -91,6 +102,7 @@ class FakeImu:
         calibrated = True
         heading = 0.0
         rate = 0.0
+        handled = False
 
     def set_motors_stopped(self, stopped):
         pass
@@ -124,3 +136,25 @@ def test_turn_over_websocket_with_sim():
         assert msg["type"] == "goal_done" and msg["status"] == "done", msg
         assert abs(msg["error"]) <= 1.5
         assert msg["heading"] == pytest.approx(-60, abs=1.5)
+
+
+def test_lifted_robot_stops_and_refuses_to_drive():
+    imu = FakeImu()
+    imu.state = type("S", (), dict(vars(FakeImu.state)))  # own copy
+    done = []
+    motors = SimMotors()
+    robot = Robot(motors, Config(), imu=imu)
+    robot.on_goal_done = done.append
+    robot.start_goal(Turn(target=90))
+    robot.control_step()
+    assert motors.right > 0
+
+    imu.state.handled = True
+    robot.control_step()
+    assert (motors.left, motors.right) == (0, 0)
+    assert done[-1]["status"] == "lifted"
+
+    robot.drive(1, 0)
+    assert (motors.left, motors.right) == (0, 0)
+    with pytest.raises(RuntimeError):
+        robot.start_goal(Turn(target=0))

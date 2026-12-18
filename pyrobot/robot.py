@@ -34,9 +34,17 @@ class Robot:
         self.goal = None  # e.g. control.Turn, updated by control_loop()
         self.on_goal_done: Callable[[dict], None] | None = None
 
+    @property
+    def handled(self) -> bool:
+        """Lifted or tilted (from the IMU): the wheels must not turn."""
+        return self.imu is not None and self.imu.state.handled
+
     def drive(self, speed: float, turn: float) -> None:
         """Must be repeated more often than `command_timeout_s`."""
         self.cancel_goal("manual")
+        if self.handled:
+            self._set(0.0, 0.0)
+            return
         left, right = mix(speed, turn)
         self._set(left * self._cfg.max_power, right * self._cfg.max_power)
         self._last_command = self._clock()
@@ -50,6 +58,8 @@ class Robot:
     def start_goal(self, goal) -> None:
         if self.imu is None or not self.imu.state.calibrated:
             raise RuntimeError("no heading: the IMU is not ready")
+        if self.handled:
+            raise RuntimeError("the robot is lifted or tilted")
         self.cancel_goal("replaced")
         self.goal = goal
 
@@ -61,6 +71,12 @@ class Robot:
         self._goal_done({"kind": goal.kind, "status": reason, "target": round(goal.target, 2)})
 
     def control_step(self) -> None:
+        if self.handled:
+            if self.goal is not None:
+                self.cancel_goal("lifted")
+            elif self.left or self.right:
+                self._set(0.0, 0.0)
+            return
         if self.goal is None:
             return
         s = self.imu.state
@@ -108,7 +124,7 @@ class Robot:
         }
         if self.imu is not None and self.imu.state.calibrated:
             s = self.imu.state
-            state |= {"heading": round(s.heading, 2), "rate": round(s.rate, 2)}
+            state |= {"heading": round(s.heading, 2), "rate": round(s.rate, 2), "handled": s.handled}
         if self.goal is not None:
             state["goal"] = {"kind": self.goal.kind, "target": round(self.goal.target, 2)}
         return state

@@ -223,6 +223,7 @@ function showState(s) {
   $("stops").textContent = s.watchdog_stops;
   // Shown clockwise positive like a compass; the robot uses CCW internally.
   if (s.heading !== undefined) $("heading").textContent = `${(-s.heading).toFixed(1)}°`;
+  $("lifted").hidden = !s.handled;
   setBar($("barL"), s.left);
   setBar($("barR"), s.right);
 }

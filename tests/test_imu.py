@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from pyrobot.config import Config
 from pyrobot.hardware import create_hardware
-from pyrobot.hardware.imu import StillnessTracker
+from pyrobot.hardware.imu import HandlingDetector, StillnessTracker
 from pyrobot.hardware.sim import SimImu, SimMotors
 from pyrobot.server import create_app
 
@@ -66,3 +66,50 @@ def test_record_run_over_websocket(tmp_path: Path):
     assert len(rows) == msg["rows"] > 10
     assert rows[-1]["heading"] < rows[0]["heading"]  # turned right
     assert any("tof" in row for row in rows)
+
+
+UP = (0.04, 0.10, -0.994)  # as measured: chip upside down, tilted ~6 deg
+FLAT_ACC = UP  # at rest the accelerometer reads +1 g along "up"
+
+
+def feed(detector, seconds, acc, gyro, t0=0.0, hz=200):
+    t = t0
+    for _ in range(int(seconds * hz)):
+        detector.update(t, acc, gyro, UP)
+        t += 1 / hz
+    return t
+
+
+def test_spinning_on_the_floor_is_not_handling():
+    d = HandlingDetector()
+    yaw_only = tuple(120 * u for u in UP)  # fast spin around "up"
+    feed(d, 2, FLAT_ACC, yaw_only)
+    assert not d.handled
+
+
+def test_short_braking_jolt_is_not_handling():
+    d = HandlingDetector()
+    t = feed(d, 1, FLAT_ACC, (0, 0, 0))
+    jolt = (FLAT_ACC[0] + 0.4, FLAT_ACC[1], FLAT_ACC[2])  # 0.4 g for 50 ms
+    t = feed(d, 0.05, jolt, (0, 0, 0), t)
+    feed(d, 0.5, FLAT_ACC, (0, 0, 0), t)
+    assert not d.handled
+
+
+def test_lifting_is_detected_then_clears_when_put_down():
+    d = HandlingDetector()
+    t = feed(d, 1, FLAT_ACC, (0, 0, 0))
+    t = feed(d, 0.2, FLAT_ACC, (60, 0, 0), t)  # pitched while picked up
+    assert d.handled
+    t = feed(d, 0.5, FLAT_ACC, (0, 0, 0), t)
+    assert d.handled  # not yet: must stay calm for a second
+    feed(d, 0.6, FLAT_ACC, (0, 0, 0), t)
+    assert not d.handled
+
+
+def test_held_at_an_angle_is_detected():
+    d = HandlingDetector()
+    t = feed(d, 1, FLAT_ACC, (0, 0, 0))
+    tilted = (0.0, 0.5, -0.87)  # ~30 deg from "up", held still
+    feed(d, 1, tilted, (0, 0, 0), t)
+    assert d.handled

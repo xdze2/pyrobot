@@ -36,6 +36,7 @@ class TurnGains:
     still_rate_dps: float = 4.0
     settle_s: float = 0.25  # must stay on target this long
     stall_boost_per_s: float = 0.6  # extra power per second while stuck
+    stuck_s: float = 1.5  # give up if still not moving after this long
     timeout_s: float = 6.0
 
 
@@ -74,6 +75,8 @@ class Turn:
                 # Stuck in the dead zone (friction): push harder over time.
                 if stopped:
                     self._stall_since = self._stall_since if self._stall_since is not None else t
+                    if t - self._stall_since > g.stuck_s:  # e.g. cable under a wheel
+                        return self._finish(heading, t, "stuck")
                     u += math.copysign(g.stall_boost_per_s * (t - self._stall_since), u)
                 else:
                     self._stall_since = None

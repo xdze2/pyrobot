@@ -80,7 +80,7 @@ main {
   position: absolute; inset: 0; display: grid; place-items: center;
   color: #888; font-size: 14px;
 }
-.nocam[hidden], .legend[hidden] { display: none; }
+.nocam[hidden], .legend[hidden], .pill[hidden] { display: none; }
 
 .panel {
   background: var(--surface);

@@ -30,9 +30,12 @@ ACCEL_LSB_PER_G = 16384.0  # +-2 g range
 class ImuState:
     """Latest values, safe to read from any thread (replaced atomically)."""
 
-    __slots__ = ("t", "heading", "rate", "bias", "calibrated")
+    __slots__ = ("t", "heading", "rate", "bias", "calibrated", "handled")
 
-    def __init__(self, t=0.0, heading=0.0, rate=0.0, bias=0.0, calibrated=False):
+    def __init__(
+        self, t=0.0, heading=0.0, rate=0.0, bias=0.0, calibrated=False, handled=False
+    ):
+        self.handled = handled  # lifted / tilted / tipped over
         self.t = t
         self.heading = heading  # deg, unwrapped (keeps counting past 360)
         self.rate = rate  # deg/s, bias removed
@@ -64,6 +67,58 @@ class StillnessTracker:
         new_bias = sum(r for _, r in self._samples) / len(self._samples)
         self._samples.clear()
         return new_bias
+
+
+class HandlingDetector:
+    """Detects the robot being lifted, tilted or tipped over.
+
+    Main signal: rotation around the horizontal axes (pitch/roll rate),
+    which driving on a flat floor does not produce. Backup: the low-passed
+    gravity direction leaving "up" (robot held still at an angle). The
+    accelerometer alone would also see hard braking, hence the low-pass.
+    Stays set until the robot has been flat and steady for `clear_s`.
+    """
+
+    def __init__(
+        self,
+        max_tilt_rate_dps: float = 40.0,
+        max_tilt_deg: float = 15.0,
+        tilt_time_constant_s: float = 0.3,
+        clear_s: float = 1.0,
+    ):
+        self.max_tilt_rate = max_tilt_rate_dps
+        self.cos_max_tilt = math.cos(math.radians(max_tilt_deg))
+        self.tau = tilt_time_constant_s
+        self.clear_s = clear_s
+        self.handled = False
+        self._acc_lp: list[float] | None = None
+        self._calm_since: float | None = None
+        self._last_t: float | None = None
+
+    def update(self, t: float, acc, gyro, up) -> bool:
+        dt = 0.0 if self._last_t is None else t - self._last_t
+        self._last_t = t
+        if self._acc_lp is None:
+            self._acc_lp = list(acc)
+        else:
+            k = min(1.0, dt / self.tau)
+            self._acc_lp = [a + k * (b - a) for a, b in zip(self._acc_lp, acc)]
+
+        yaw = sum(g * u for g, u in zip(gyro, up))
+        tilt_rate = math.sqrt(max(0.0, sum(g * g for g in gyro) - yaw * yaw))
+        norm = math.sqrt(sum(a * a for a in self._acc_lp)) or 1.0
+        cos_tilt = sum(a * u for a, u in zip(self._acc_lp, up)) / norm
+
+        bad = tilt_rate > self.max_tilt_rate or cos_tilt < self.cos_max_tilt
+        if bad:
+            self.handled = True
+            self._calm_since = None
+        elif self.handled:
+            if self._calm_since is None:
+                self._calm_since = t
+            elif t - self._calm_since >= self.clear_s:
+                self.handled = False
+        return self.handled
 
 
 class Imu:
@@ -149,6 +204,7 @@ class Imu:
             return
 
         tracker = StillnessTracker()
+        handling = HandlingDetector()
         heading = 0.0
         last_t = time.monotonic()
         period = 1 / self._cfg.imu_rate_hz
@@ -156,7 +212,7 @@ class Imu:
 
         while self._running:
             try:
-                _acc, gyro = self._read()
+                acc, gyro = self._read()
             except OSError:
                 log.warning("imu read error")
                 time.sleep(period)
@@ -170,10 +226,13 @@ class Imu:
             if self._reset_requested:
                 heading, self._reset_requested = 0.0, False
 
-            still = self._still_since is not None and t - self._still_since > 0.5
+            handled = handling.update(t, acc, gyro, up)
+            still = (
+                not handled and self._still_since is not None and t - self._still_since > 0.5
+            )
             new_bias = tracker.add(t, raw, bias, still)
             if new_bias is not None:
                 bias = 0.7 * bias + 0.3 * new_bias  # move gently
 
-            self.state = ImuState(t, heading, rate, bias, True)
+            self.state = ImuState(t, heading, rate, bias, True, handled)
             time.sleep(max(0.0, period - (time.monotonic() - t)))
