@@ -136,3 +136,4 @@ bin/
 
 *.csv
 *.png
+!docs/*.png
