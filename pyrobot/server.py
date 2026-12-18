@@ -1,0 +1,209 @@
+"""Web server: serves the page, streams camera + sensors, receives commands.
+
+WebSocket /ws protocol
+  server -> client
+    binary frames: one JPEG camera image each
+    {"type": "hello", "config": {...}}
+    {"type": "tof", "t": s, "distance": [64 mm], "valid": [64 bool]}
+    {"type": "state", "left": p, "right": p, "camera_fps": f, ...}  (5 Hz)
+  client -> server
+    {"type": "drive", "speed": -1..1, "turn": -1..1}  repeat every ~100 ms
+    {"type": "stop"}
+"""
+
+import argparse
+import asyncio
+import json
+import logging
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.staticfiles import StaticFiles
+
+from pyrobot.config import Config
+from pyrobot.hardware import Hardware, create_hardware
+from pyrobot.robot import Robot
+
+log = logging.getLogger("pyrobot")
+
+WEB_DIR = Path(__file__).parent / "web"
+
+
+class Client:
+    """One browser. Only the latest frame and latest message of each type
+    are kept, so a slow connection skips frames instead of lagging."""
+
+    def __init__(self, ws: WebSocket):
+        self.ws = ws
+        self._wake = asyncio.Event()
+        self._frame: bytes | None = None
+        self._messages: dict[str, dict] = {}
+
+    def push_frame(self, jpeg: bytes) -> None:
+        self._frame = jpeg
+        self._wake.set()
+
+    def push(self, msg: dict) -> None:
+        self._messages[msg["type"]] = msg
+        self._wake.set()
+
+    async def send_loop(self) -> None:
+        try:
+            while True:
+                await self._wake.wait()
+                self._wake.clear()
+                messages, self._messages = self._messages, {}
+                for msg in messages.values():
+                    await self.ws.send_text(json.dumps(msg))
+                if self._frame is not None:
+                    frame, self._frame = self._frame, None
+                    await self.ws.send_bytes(frame)
+        except (WebSocketDisconnect, RuntimeError):
+            pass  # connection closed; the receive side cleans up
+
+
+class Hub:
+    def __init__(self):
+        self.clients: set[Client] = set()
+        self._frame_times: list[float] = []
+
+    def publish_frame(self, jpeg: bytes) -> None:
+        now = time.monotonic()
+        self._frame_times = [t for t in self._frame_times if now - t < 2.0] + [now]
+        for client in self.clients:
+            client.push_frame(jpeg)
+
+    def publish(self, msg: dict) -> None:
+        for client in self.clients:
+            client.push(msg)
+
+    @property
+    def camera_fps(self) -> float:
+        now = time.monotonic()
+        return round(len([t for t in self._frame_times if now - t < 2.0]) / 2.0, 1)
+
+
+def create_app(cfg: Config, hw: Hardware) -> FastAPI:
+    robot = Robot(hw.motors, cfg)
+    hub = Hub()
+
+    async def state_loop():
+        while True:
+            hub.publish(
+                {
+                    "type": "state",
+                    **robot.state(),
+                    "camera_fps": hub.camera_fps,
+                    "clients": len(hub.clients),
+                }
+            )
+            await asyncio.sleep(0.2)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        loop = asyncio.get_running_loop()
+
+        def from_thread(fn):
+            """Sensor threads hand their data over to the event loop."""
+
+            def callback(data):
+                try:
+                    loop.call_soon_threadsafe(fn, data)
+                except RuntimeError:
+                    pass  # loop closed during shutdown
+
+            return callback
+
+        if hw.camera:
+            try:
+                hw.camera.start(from_thread(hub.publish_frame))
+            except Exception:
+                log.exception("camera failed to start")
+        if hw.tof:
+            hw.tof.start(from_thread(lambda frame: hub.publish({"type": "tof", **frame})))
+
+        tasks = [asyncio.create_task(robot.watchdog_loop()), asyncio.create_task(state_loop())]
+        try:
+            yield
+        finally:
+            for task in tasks:
+                task.cancel()
+            robot.stop()
+            for device in (hw.camera, hw.tof):
+                if device:
+                    try:
+                        device.stop()
+                    except Exception:
+                        log.exception("error stopping %s", device)
+            hw.motors.close()
+
+    app = FastAPI(lifespan=lifespan)
+    app.state.robot = robot
+    app.state.hub = hub
+
+    @app.websocket("/ws")
+    async def websocket(ws: WebSocket):
+        await ws.accept()
+        await ws.send_text(
+            json.dumps(
+                {
+                    "type": "hello",
+                    "config": {
+                        "camera_size": cfg.camera_size,
+                        "tof_fov_in_camera": cfg.tof_fov_in_camera,
+                        "command_timeout_s": cfg.command_timeout_s,
+                        "max_power": cfg.max_power,
+                    },
+                }
+            )
+        )
+        client = Client(ws)
+        hub.clients.add(client)
+        sender = asyncio.create_task(client.send_loop())
+        log.info("client connected (%d)", len(hub.clients))
+        try:
+            while True:
+                try:
+                    msg = json.loads(await ws.receive_text())
+                    kind = msg.get("type")
+                    if kind == "drive":
+                        robot.drive(float(msg.get("speed", 0)), float(msg.get("turn", 0)))
+                    elif kind == "stop":
+                        robot.stop()
+                except (ValueError, TypeError, AttributeError):
+                    log.warning("ignoring malformed message")
+        except WebSocketDisconnect:
+            pass
+        finally:
+            hub.clients.discard(client)
+            sender.cancel()
+            robot.stop()
+            log.info("client disconnected (%d)", len(hub.clients))
+
+    app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
+    return app
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Robot web server")
+    parser.add_argument("--sim", action="store_true", help="simulated hardware")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--max-power", type=float, help="wheel power cap, 0..1")
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cfg = Config()
+    if args.max_power is not None:
+        cfg.max_power = max(0.0, min(1.0, args.max_power))
+
+    import uvicorn
+
+    app = create_app(cfg, create_hardware(cfg, sim=args.sim))
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

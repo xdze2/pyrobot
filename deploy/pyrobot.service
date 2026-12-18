@@ -1,0 +1,15 @@
+[Unit]
+Description=pyrobot web control
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bird
+WorkingDirectory=/home/bird/pyrobot
+ExecStart=/home/bird/venv/bin/python -m pyrobot.server --port 8000
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

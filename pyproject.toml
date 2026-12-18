@@ -1,0 +1,30 @@
+[project]
+name = "pyrobot"
+version = "0.2.0"
+description = "Raspberry Pi robot (Pimoroni Trilobot) driven from a web page"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "websockets",
+]
+
+[project.optional-dependencies]
+# On the Pi these come from apt (python3-lgpio, python3-picamera2, ...)
+# plus `pip install vl53l5cx-ctypes` in ~/venv.
+pi = ["lgpio", "picamera2", "vl53l5cx-ctypes"]
+# Simulated camera frames on a laptop.
+sim = ["pillow"]
+
+[dependency-groups]
+dev = ["pytest", "httpx", "pillow"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["pyrobot*"]
+
+[tool.setuptools.package-data]
+pyrobot = ["web/*"]

@@ -1,64 +1,55 @@
-import pigpio
-from enum import IntEnum
+"""Wheel motors through the DRV8833 H-bridge, using lgpio."""
+
+import lgpio
+
+from pyrobot.config import Config, WheelPins
 
 
-class DecayMode(IntEnum):
-    FAST = 0
-    SLOW = 1
+class Motors:
+    def __init__(self, cfg: Config, enable: bool = True):
+        self._cfg = cfg
+        self._h = lgpio.gpiochip_open(0)
+        self._wheel_pins = [
+            cfg.left_wheel.forward_high,
+            cfg.left_wheel.forward_pwm,
+            cfg.right_wheel.forward_high,
+            cfg.right_wheel.forward_pwm,
+        ]
+        for pin in (cfg.motor_enable_pin, *self._wheel_pins):
+            lgpio.gpio_claim_output(self._h, pin, 0)
+        self._duty: dict[int, float | None] = {pin: None for pin in self._wheel_pins}
+        # enable=False lets the pin logic run without the wheels moving.
+        lgpio.gpio_write(self._h, cfg.motor_enable_pin, 1 if enable else 0)
 
+    def set(self, left: float, right: float) -> None:
+        """Wheel power in -1..1 (positive = forward). 0 brakes."""
+        self._wheel(self._cfg.left_wheel, left)
+        self._wheel(self._cfg.right_wheel, right)
 
-class WheelMotor:
+    def stop(self) -> None:
+        self.set(0.0, 0.0)
 
-    PWM_FREQ = 50
-    # max 8000Hz at default sample_rate (5 us)
-    # https://abyz.me.uk/rpi/pigpio/python.html#set_PWM_frequency
+    def close(self) -> None:
+        """Coast, disable the driver and release the pins."""
+        for pin in self._wheel_pins:
+            self._output(pin, 0)
+        lgpio.gpio_write(self._h, self._cfg.motor_enable_pin, 0)
+        lgpio.gpiochip_close(self._h)
 
-    # https://e2e.ti.com/support/motor-drivers-group/motor-drivers/f/motor-drivers-forum/251780/drv8833-pwm-control
+    def _wheel(self, pins: WheelPins, power: float) -> None:
+        # Slow decay: one input held high, the other PWMed. While the PWM
+        # pin is low the motor is driven, while it is high it brakes.
+        if power >= 0:
+            high, pwm = pins.forward_high, pins.forward_pwm
+        else:
+            high, pwm = pins.forward_pwm, pins.forward_high
+        self._output(high, 100)
+        self._output(pwm, 100 * (1 - min(1.0, abs(power))))
 
-    def __init__(self, pin_in1: int, pin_in2: int, enable_pin: int, gpio: pigpio.pi):
-        self.pin1 = pin_in1
-        self.pin2 = pin_in2
-        self.pin_en = enable_pin
-        self.gpio = gpio
-
-        self.pwm_decay_mode = DecayMode.SLOW
-
-        self.gpio.set_mode(self.pin_en, pigpio.OUTPUT)
-
-        for pin in (self.pin1, self.pin2):
-            self.gpio.set_mode(pin, pigpio.OUTPUT)
-            freq = gpio.set_PWM_frequency(pin, self.PWM_FREQ)
-            self.gpio.set_PWM_range(pin, 100)  # use % to set speed
-
-    def set_speed(self, speed: int):
-        """MAX SPEED = 100"""
-
-        if not self.is_enable():
-            self.enable()
-
-        pin_pwm, pin_fix = (
-            (self.pin1, self.pin2) if speed >= 0 else (self.pin2, self.pin1)
-        )
-
-        duty_cycle = max(0, 100 - abs(speed))
-        self.gpio.set_PWM_dutycycle(pin_pwm, duty_cycle)
-        self.gpio.set_PWM_dutycycle(pin_fix, 100 * self.pwm_decay_mode)
-
-    def enable(self):
-        self.gpio.write(self.pin_en, 1)
-
-    def disable(self):
-        self.gpio.write(self.pin_en, 0)
-
-    def is_enable(self) -> bool:
-        return self.gpio.read(self.pin_en)
-
-    def brake(self):
-        """Slow decay."""
-        self.gpio.set_PWM_dutycycle(self.pin1, 100)
-        self.gpio.set_PWM_dutycycle(self.pin2, 100)
-
-    def coast(self):
-        """Fast decay."""
-        self.gpio.set_PWM_dutycycle(self.pin1, 0)
-        self.gpio.set_PWM_dutycycle(self.pin2, 0)
+    def _output(self, pin: int, duty: float) -> None:
+        duty = round(duty, 1)
+        if self._duty[pin] == duty:
+            return  # restarting the PWM on every command would glitch
+        self._duty[pin] = duty
+        # lgpio holds the pin steadily low at 0% and high at 100%.
+        lgpio.tx_pwm(self._h, pin, self._cfg.pwm_frequency_hz, duty)
