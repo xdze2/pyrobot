@@ -27,6 +27,9 @@ class MarkerPose:
     side_px: float  # marker size in the image (detection quality)
     right: float = 0.0  # m, marker centre in the camera frame: to the right
     forward: float = 0.0  # m, ... and ahead
+    # Which way the marker's front points, in the robot's frame (deg, CCW
+    # from straight ahead): 180 = facing the robot squarely.
+    facing: float = 180.0
     corners: list = field(default_factory=list)  # 4 image points [x, y], px
 
 
@@ -69,6 +72,8 @@ class MarkerDetector:
                 side_px=float(np.mean([np.linalg.norm(pts[k] - pts[(k + 1) % 4]) for k in range(4)])),
                 right=float(tvec.ravel()[0]),
                 forward=float(tvec.ravel()[2]),
+                # Camera frame: x right, z ahead; robot frame: ahead, left.
+                facing=float(np.degrees(np.arctan2(-normal[0], normal[2]))),
                 corners=[[round(float(x), 1), round(float(y), 1)] for x, y in pts],
             )
         return poses

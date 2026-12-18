@@ -214,7 +214,7 @@ class Scan:
     headings: list[float]
     final: float | None = None
     frames_per_stop: int = 3
-    settle_s: float = 0.25  # after the turn, before trusting the ToF
+    settle_s: float = 0.35  # after the turn: ToF settled, markers seen
     stop_timeout_s: float = 2.0  # no ToF frames: give up
     kind: str = "scan"
 

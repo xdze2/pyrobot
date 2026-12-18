@@ -19,12 +19,19 @@ Frames: x forward at the map's heading 0, y to the left, heading CCW (deg).
 """
 
 import base64
+import json
 import math
+import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
 from pyrobot.config import Config
+
+def wrap_deg(a: float) -> float:
+    return (a + 180.0) % 360.0 - 180.0
+
 
 HIT = 0.9  # evidence added at a ray's end
 MISS = -0.4  # ... and along it (weaker: a thin ray may graze an obstacle)
@@ -120,8 +127,16 @@ def analyse_reading(distance, valid, cfg: Config) -> Reading:
             rays.append(Ray(bearing, nearest))
         elif free > 0.05:
             rays.append(Ray(bearing, min(free, cfg.map_max_range_m), hit=False))
-        # Overhead hits at a wall's distance are just the wall's top.
-        high = [h for h in high if nearest is None or h < nearest - 0.10]
+        # Covered only where the robot's height band is seen open beneath:
+        # free space reaching that far, or an obstacle farther back (the
+        # wall under a bed). Otherwise it may just be the top of a wall
+        # whose lower rows got no echo (glancing off a shiny floor).
+        def open_beneath(h: float) -> bool:
+            if nearest is not None:
+                return nearest > h + 0.10
+            return free >= 0.8 * h
+
+        high = [h for h in high if open_beneath(h)]
         if high:
             # The underside is a surface: covered from its first hit to the
             # obstacle under it (or its last hit).
@@ -306,6 +321,9 @@ class Mapper:
         self.scans = 0
         self.last_match: dict | None = None
         self.landmarks: dict[int, "Landmark"] = {}
+        # False after loading a saved map, until a marker or a clear scan
+        # match says where the robot is; meanwhile nothing is added.
+        self.localized = True
         self.dirty = False  # grid changed since the last map message
 
     def pose(self, imu_heading: float) -> Pose:
@@ -331,6 +349,8 @@ class Mapper:
 
     def add_frame(self, distance, valid, imu_heading: float, weight: float) -> None:
         """One ToF frame from the current pose (no matching)."""
+        if not self.localized:
+            return
         reading = analyse_reading(distance, valid, self.cfg)
         if reading.rays or reading.overhead:
             self.grid.integrate(self.pose(imu_heading), reading.rays, weight)
@@ -356,7 +376,20 @@ class Mapper:
         ]
         pose = self.pose(ref)
         stats = {"matched": False, "reason": "first scan"}
-        if match and self.grid.occupied_cells >= self.MIN_OCCUPIED_TO_MATCH and rays:
+        if not self.localized:
+            # Saved map, position only guessed: search wider, and add
+            # nothing unless the scan clearly fits.
+            if self.grid.occupied_cells >= self.MIN_OCCUPIED_TO_MATCH and rays:
+                corrected, stats = self.grid.match(pose, rays, max_shift_m=0.3, max_turn_deg=10.0)
+                if stats["score_after"] >= self.MIN_FIT * stats["hits"]:
+                    self.x, self.y = corrected.x, corrected.y
+                    self.heading_offset += corrected.heading - pose.heading
+                    self.localized = True
+                    stats["reason"] = "located on the saved map"
+            if not self.localized:
+                self.last_match = {"matched": False, "reason": "not located: no clear fit, look for a marker"}
+                return self.last_match
+        elif match and self.grid.occupied_cells >= self.MIN_OCCUPIED_TO_MATCH and rays:
             corrected, stats = self.grid.match(pose, rays)
             # Only trust a clear fit: enough of the hits on known obstacles.
             # Otherwise (new area, something moved) keep dead reckoning.
@@ -375,24 +408,119 @@ class Mapper:
         self.dirty = True
         return stats
 
-    def see_marker(self, marker_id: int, forward: float, right: float, imu_heading: float) -> "Landmark":
-        """A marker seen from the current pose (camera frame, metres): place
-        it on the map, averaging sightings (nearer ones count more)."""
-        pose = self.pose(imu_heading)
+    # Landmarks: sightings before a marker becomes an anchor, and the
+    # disagreement beyond which a sighting is ignored.
+    FREEZE_SIGHTINGS = 5
+    OUTLIER_M, OUTLIER_DEG = 0.30, 15.0
+    MOVED_AFTER = 20  # consecutive outliers: the marker was moved
+
+    def _marker_in_map(self, pose: Pose, forward: float, right: float, facing: float):
         a = math.radians(pose.heading)
         ahead, left = forward + self.cfg.camera_offset_m, -right
         x = pose.x + ahead * math.cos(a) - left * math.sin(a)
         y = pose.y + ahead * math.sin(a) + left * math.cos(a)
-        w = 1 / max(0.3, math.hypot(forward, right)) ** 2
-        mark = self.landmarks.setdefault(marker_id, Landmark(marker_id))
-        total = mark.weight + w
-        mark.x += (x - mark.x) * w / total
-        mark.y += (y - mark.y) * w / total
-        mark.weight, mark.sightings = total, mark.sightings + 1
-        return mark
+        return x, y, pose.heading + facing
 
-    def landmarks_message(self) -> dict:
-        return {"type": "landmarks", "landmarks": [m.as_dict() for m in self.landmarks.values()]}
+    def pose_from_marker(self, mark: "Landmark", forward: float, right: float, facing: float) -> Pose:
+        """Where the robot must be to see `mark` like this."""
+        heading = mark.facing - facing
+        a = math.radians(heading)
+        ahead, left = forward + self.cfg.camera_offset_m, -right
+        x = mark.x - (ahead * math.cos(a) - left * math.sin(a))
+        y = mark.y - (ahead * math.sin(a) + left * math.cos(a))
+        return Pose(x, y, heading)
+
+    def see_marker(
+        self, marker_id: int, forward: float, right: float, imu_heading: float, facing: float = 180.0
+    ) -> dict:
+        """A marker seen while the robot stands still (camera frame,
+        metres). New markers are placed (averaging sightings, nearer ones
+        count more); once anchored, a sighting corrects the robot's pose.
+        Returns what was done."""
+        pose = self.pose(imu_heading)
+        dist = math.hypot(forward, right)
+        mark = self.landmarks.get(marker_id)
+        if mark is None or not mark.anchored:
+            if not self.localized:
+                return {"id": marker_id, "action": "ignored (robot not located)"}
+            x, y, f = self._marker_in_map(pose, forward, right, facing)
+            mark = self.landmarks.setdefault(marker_id, Landmark(marker_id))
+            mark.add(x, y, f, 1 / max(0.3, dist) ** 2)
+            return {"id": marker_id, "action": "placing"}
+
+        seen = self.pose_from_marker(mark, forward, right, facing)
+        dx, dy = seen.x - pose.x, seen.y - pose.y
+        dh = wrap_deg(seen.heading - pose.heading)
+        if not self.localized:  # just booted, or lost: take the marker's word
+            self.x, self.y = seen.x, seen.y
+            self.heading_offset += dh
+            self.localized = True
+            mark.outliers = 0
+            return {"id": marker_id, "action": "located", "shift_m": [round(dx, 3), round(dy, 3)],
+                    "turn_deg": round(dh, 1)}
+        if math.hypot(dx, dy) > self.OUTLIER_M or abs(dh) > self.OUTLIER_DEG:
+            mark.outliers += 1
+            if mark.outliers >= self.MOVED_AFTER:  # moved: place it again
+                del self.landmarks[marker_id]
+                return {"id": marker_id, "action": "moved, forgotten"}
+            return {"id": marker_id, "action": "outlier"}
+        mark.outliers = 0
+        # Pull part-way: near markers more; the heading gently (the gyro
+        # is better over short times, the marker's angle is noisy).
+        k = 0.25 * min(1.0, (0.8 / max(dist, 0.8)) ** 2)
+        self.x += k * dx
+        self.y += k * dy
+        self.heading_offset += 0.3 * k * dh
+        return {"id": marker_id, "action": "corrected", "shift_m": [round(k * dx, 3), round(k * dy, 3)]}
+
+    def landmarks_message(self, events: list | None = None) -> dict:
+        return {"type": "landmarks", "landmarks": [m.as_dict() for m in self.landmarks.values()],
+                "events": events or [], "localized": self.localized}
+
+    # -- saved map (survives restarts) ----------------------------------------
+
+    def save(self, path: Path, imu_heading: float) -> None:
+        meta = {
+            "cell_m": self.grid.cell,
+            "size": self.grid.size,
+            "pose": self.pose(imu_heading).as_dict(),
+            "scans": self.scans,
+            "landmarks": [
+                {"id": m.id, "x": m.x, "y": m.y, "facing": m.facing, "weight": m.weight,
+                 "sightings": m.sightings, "fx": m._fx, "fy": m._fy}
+                for m in self.landmarks.values()
+            ],
+            "saved": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp.npz")
+        np.savez_compressed(tmp, logodds=self.grid.logodds, overhead=self.grid.overhead,
+                            meta=np.array(json.dumps(meta)))
+        tmp.replace(path)  # never a half-written map
+
+    def load(self, path: Path, imu_heading: float) -> bool:
+        """Load a saved map. The robot may have been moved since: its saved
+        pose is only a guess until a marker or a scan confirms it."""
+        try:
+            data = np.load(path)
+            meta = json.loads(str(data["meta"]))
+        except (OSError, ValueError, KeyError):
+            return False
+        if meta["size"] != self.grid.size or meta["cell_m"] != self.grid.cell:
+            return False
+        self.reset()
+        self.grid.logodds[:] = data["logodds"]
+        self.grid.overhead[:] = data["overhead"]
+        self.scans = meta["scans"]
+        for m in meta["landmarks"]:
+            mark = Landmark(m["id"], m["x"], m["y"], m["facing"], m["weight"], m["sightings"])
+            mark._fx, mark._fy = m["fx"], m["fy"]
+            self.landmarks[mark.id] = mark
+        p = meta["pose"]
+        self.x, self.y = p["x"], p["y"]
+        self.heading_offset = p["heading"] - imu_heading
+        self.localized = False
+        return True
 
     def message(self, imu_heading: float) -> dict:
         self.dirty = False
@@ -406,6 +534,7 @@ class Mapper:
             "scans": self.scans,
             "match": self.last_match,
             "landmarks": [m.as_dict() for m in self.landmarks.values()],
+            "localized": self.localized,
         }
 
 
@@ -416,8 +545,26 @@ class Landmark:
     id: int
     x: float = 0.0
     y: float = 0.0
+    facing: float = 0.0  # deg, map frame: which way its front points
     weight: float = 0.0  # sum of the sightings' weights
     sightings: int = 0
+    outliers: int = 0  # consecutive sightings that disagreed
+    _fx: float = 0.0  # weighted sum of the facing direction (unit vectors)
+    _fy: float = 0.0
+
+    def add(self, x: float, y: float, facing: float, w: float) -> None:
+        total = self.weight + w
+        self.x += (x - self.x) * w / total
+        self.y += (y - self.y) * w / total
+        self._fx += w * math.cos(math.radians(facing))
+        self._fy += w * math.sin(math.radians(facing))
+        self.facing = math.degrees(math.atan2(self._fy, self._fx))
+        self.weight, self.sightings = total, self.sightings + 1
+
+    @property
+    def anchored(self) -> bool:
+        return self.sightings >= Mapper.FREEZE_SIGHTINGS
 
     def as_dict(self) -> dict:
-        return {"id": self.id, "x": round(self.x, 3), "y": round(self.y, 3), "n": self.sightings}
+        return {"id": self.id, "x": round(self.x, 3), "y": round(self.y, 3),
+                "facing": round(self.facing, 1), "n": self.sightings, "anchored": self.anchored}

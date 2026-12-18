@@ -74,6 +74,7 @@ class Config:
     map_cell_m: float = 0.025
     map_size_cells: int = 320  # 8 m x 8 m, robot starts in the middle
     map_max_range_m: float = 2.0  # farther readings are too coarse to map
+    map_file: str = "~/pyrobot-maps/map.npz"  # saved after scans, every 30 s, at exit
     # ToF position ahead of the wheel axis (the spin centre). From photos:
     # the sensor bracket is almost above the axle. To measure.
     tof_offset_m: float = 0.02

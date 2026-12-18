@@ -62,6 +62,7 @@ h1 { font-size: 18px; margin: 0 8px 0 0; letter-spacing: .02em; }
 }
 .pill.on { color: var(--ok); }
 .pill.off { color: var(--danger); }
+.pill.warn { color: #c98a00; }
 
 /* One screen: camera | map | controls, as tall as the window. */
 body { height: 100vh; display: flex; flex-direction: column; }
@@ -184,13 +185,14 @@ kbd {
 }
 .maphead button#scan { background: var(--accent); border-color: var(--accent); color: #fff; }
 .maphead button.quiet { color: var(--muted); }
-.mapinfo { margin-left: auto; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.mapinfo.hint { margin-left: auto; font-style: italic; }
+.mapinfo { margin-left: 8px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 /* Unknown = what shows through the canvas: darker grey, hatched. */
 #map, .maplegend i.unk {
   background-color: var(--map-unknown);
   background-image: repeating-linear-gradient(45deg, var(--map-hatch) 0 2px, transparent 2px 7px);
 }
-#map { width: 100%; flex: 1; min-height: 0; display: block; border-radius: 6px; }
+#map { width: 100%; flex: 1; min-height: 0; display: block; border-radius: 6px; cursor: crosshair; }
 .maplegend { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; color: var(--muted); }
 .maplegend i { width: 12px; height: 12px; border-radius: 3px; border: 1px solid var(--border); display: inline-block; }
 .maplegend i.free { background: var(--map-free); }

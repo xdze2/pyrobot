@@ -5,6 +5,7 @@ import time
 from typing import Callable
 
 from pyrobot.config import Config
+from pyrobot.control import DriveGains, wrap180
 
 
 def mix(speed: float, turn: float) -> tuple[float, float]:
@@ -33,6 +34,9 @@ class Robot:
         self.watchdog_stops = 0
         self.stopped_since: float | None = clock()  # wheels at rest since
         self.goal = None  # e.g. control.Turn, updated by control_loop()
+        # Manual driving straight (no turn): the gyro holds the heading.
+        self._hold: dict | None = None
+        self._hold_gains = DriveGains()
         self.on_goal_done: Callable[[dict], None] | None = None
 
     @property
@@ -41,22 +45,51 @@ class Robot:
         return self.imu is not None and self.imu.state.handled
 
     def drive(self, speed: float, turn: float) -> None:
-        """Must be repeated more often than `command_timeout_s`."""
+        """Must be repeated more often than `command_timeout_s`.
+
+        Straight (turn 0), the gyro holds the heading the robot had when it
+        started going straight; any turn releases the hold."""
         self.cancel_goal("manual")
         if self.handled:
+            self._hold = None
             self._set(0.0, 0.0)
             return
+        self._last_command = self._clock()
+        imu_ready = self.imu is not None and self.imu.state.calibrated
+        if turn == 0 and speed != 0 and imu_ready:
+            power = max(-1.0, min(1.0, speed)) * self._cfg.max_power
+            if self._hold is None or (self._hold["power"] > 0) != (power > 0):
+                self._hold = {"heading": self.imu.state.heading, "integral": 0.0,
+                              "t": self._clock()}
+            self._hold["power"] = power
+            self._apply_hold()
+            return
+        self._hold = None
         left, right = mix(speed, turn)
         self._set(left * self._cfg.max_power, right * self._cfg.max_power)
-        self._last_command = self._clock()
+
+    def _apply_hold(self) -> None:
+        h, g, s = self._hold, self._hold_gains, self.imu.state
+        now = self._clock()
+        dt, h["t"] = min(0.1, now - h["t"]), now
+        error = wrap180(h["heading"] - s.heading)
+        limit = g.max_integral / g.ki
+        h["integral"] = max(-limit, min(limit, h["integral"] + error * dt))
+        steer = g.kp * error - g.kd * s.rate + g.ki * h["integral"]
+        steer = max(-g.max_steer, min(g.max_steer, steer))
+        cap = self._cfg.max_power
+        p = h["power"]
+        self._set(max(-cap, min(cap, p - steer)), max(-cap, min(cap, p + steer)))
 
     def stop(self) -> None:
         self.cancel_goal("stopped")
+        self._hold = None
         self._set(0.0, 0.0)
 
     # -- closed-loop goals --------------------------------------------------
 
     def start_goal(self, goal) -> None:
+        self._hold = None
         if self.imu is None or not self.imu.state.calibrated:
             raise RuntimeError("no heading: the IMU is not ready")
         if self.handled:
@@ -82,6 +115,8 @@ class Robot:
                 self._set(0.0, 0.0)
             return
         if self.goal is None:
+            if self._hold is not None and (self.left or self.right):
+                self._apply_hold()  # between the page's drive commands
             return
         s = self.imu.state
         out = self.goal.update(s.heading, s.rate, self._clock())

@@ -105,6 +105,7 @@ def test_reading_classifies_by_height():
     put(7, 3, zone_distance_for_height(cfg, 7, 0.0))
     # Column 5: something at 30 cm height (row 0): overhead, not an obstacle.
     put(0, 5, zone_distance_for_height(cfg, 0, 0.30))
+    put(3, 5, 3.5)  # ... with open space under it at robot height
     # Column 7: nothing within range at the horizon.
     put(4, 7, 3.5)
     reading = analyse_reading(distance, valid, cfg)
@@ -275,10 +276,11 @@ def test_marker_placed_on_the_map():
     mapper.x, mapper.y = 0.5, 0.2
     # Facing +y (heading 90): a marker 1 m ahead, 0.1 m to the right
     # (camera frame) is at x = 0.5 + 0.1, y = 0.2 + 1 + camera offset.
-    m = mapper.see_marker(5, forward=1.0, right=0.1, imu_heading=90.0)
+    mapper.see_marker(5, forward=1.0, right=0.1, imu_heading=90.0)
+    m = mapper.landmarks[5]
     assert (m.x, m.y) == (pytest.approx(0.6), pytest.approx(1.2 + cfg.camera_offset_m))
     # A second, farther sighting moves it less than halfway.
-    m = mapper.see_marker(5, forward=2.0, right=0.1, imu_heading=90.0)
+    mapper.see_marker(5, forward=2.0, right=0.1, imu_heading=90.0)
     assert 1.22 < m.y < 1.72
     assert m.sightings == 2
     assert mapper.message(90.0)["landmarks"][0]["id"] == 5
@@ -356,3 +358,118 @@ def test_manual_driving_moves_the_robot_on_the_map():
                     break
     # 0.6 x 0.8 max power = 0.48 -> ~0.067 m/s for ~1.5 s
     assert pose is not None and 0.07 < pose["x"] < 0.13
+
+
+def test_wall_top_alone_is_not_covered():
+    """Only the top row echoes (the lower ones glance off the floor): the
+    hit is high, but nothing shows open space under it."""
+    cfg = Config()
+    distance, valid = [0] * 64, [False] * 64
+    for col in range(8):
+        d = zone_distance_for_height(cfg, 0, 0.30)
+        distance[col], valid[col] = int(d * 1000), True
+    reading = analyse_reading(distance, valid, cfg)
+    assert reading.overhead == []
+    # Same, with the floor seen far enough below: now it is covered.
+    for col in range(8):
+        distance[7 * 8 + col], valid[7 * 8 + col] = int(zone_distance_for_height(cfg, 7, 0.0) * 1000), True
+        distance[3 * 8 + col], valid[3 * 8 + col] = 3500, True  # nothing ahead at robot height
+    assert len(analyse_reading(distance, valid, cfg).overhead) == 8
+
+
+def sighting(cfg, robot: Pose, mark_xy, mark_facing):
+    """What the camera measures (forward, right, facing in the robot
+    frame) for a marker at `mark_xy` facing `mark_facing` (map, deg)."""
+    a = math.radians(robot.heading)
+    dx, dy = mark_xy[0] - robot.x, mark_xy[1] - robot.y
+    ahead = dx * math.cos(a) + dy * math.sin(a) - cfg.camera_offset_m
+    left = -dx * math.sin(a) + dy * math.cos(a)
+    return {"forward": ahead, "right": -left, "facing": mark_facing - robot.heading}
+
+
+MARK = ((1.2, 0.3), 190.0)  # on a wall ahead, facing back towards the robot
+
+
+def anchored_mapper(cfg):
+    mapper = Mapper(cfg)
+    for _ in range(Mapper.FREEZE_SIGHTINGS):
+        mapper.see_marker(7, imu_heading=0.0, **sighting(cfg, Pose(0, 0, 0), *MARK))
+    assert mapper.landmarks[7].anchored
+    return mapper
+
+
+def test_marker_is_placed_with_its_facing():
+    mapper = anchored_mapper(cfg := Config())
+    m = mapper.landmarks[7]
+    assert (m.x, m.y) == (pytest.approx(1.2), pytest.approx(0.3))
+    assert wrap(m.facing - 190.0) == pytest.approx(0.0, abs=1e-6)
+
+
+def wrap(a):
+    return (a + 180) % 360 - 180
+
+
+def test_anchored_marker_corrects_drift():
+    cfg = Config()
+    mapper = anchored_mapper(cfg)
+    # The robot drives to (0.5, -0.2) turned 20 deg, but dead reckoning
+    # says (0.58, -0.15).
+    truth = Pose(0.5, -0.2, 20.0)
+    mapper.x, mapper.y = 0.58, -0.15
+    for _ in range(30):  # still for a few seconds: ~4 sightings per second
+        e = mapper.see_marker(7, imu_heading=20.0, **sighting(cfg, truth, *MARK))
+    assert e["action"] == "corrected"
+    assert (mapper.x, mapper.y) == (pytest.approx(0.5, abs=0.005), pytest.approx(-0.2, abs=0.005))
+
+
+def test_marker_outliers_ignored_then_forgotten():
+    cfg = Config()
+    mapper = anchored_mapper(cfg)
+    moved = ((1.2, 0.9), 190.0)  # someone moved the marker by 60 cm
+    for k in range(Mapper.MOVED_AFTER - 1):
+        e = mapper.see_marker(7, imu_heading=0.0, **sighting(cfg, Pose(), *moved))
+        assert e["action"] == "outlier"
+    assert (mapper.x, mapper.y) == (0.0, 0.0)  # not pulled
+    e = mapper.see_marker(7, imu_heading=0.0, **sighting(cfg, Pose(), *moved))
+    assert e["action"] == "moved, forgotten" and 7 not in mapper.landmarks
+
+
+def test_saved_map_then_located_by_a_marker(tmp_path):
+    cfg = Config()
+    mapper = anchored_mapper(cfg)
+    mapper.add_scan(scan_at(Pose(0, 0, 0), cfg))
+    path = tmp_path / "map.npz"
+    mapper.save(path, imu_heading=0.0)
+
+    # Reboot: the IMU heading starts at 0 wherever the robot faces now. The
+    # robot was carried to (0.3, -0.4), facing 35 deg on the map.
+    later = Mapper(cfg)
+    assert later.load(path, imu_heading=0.0)
+    assert not later.localized
+    assert later.grid.occupied_cells == mapper.grid.occupied_cells
+    later.add_frame(*fake_reading(Pose(), cfg), 0.0, weight=1.0)  # ignored while lost
+    assert np.array_equal(later.grid.logodds, mapper.grid.logodds)
+
+    truth = Pose(0.3, -0.4, 35.0)
+    e = later.see_marker(7, imu_heading=0.0, **sighting(cfg, truth, *MARK))
+    assert e["action"] == "located" and later.localized
+    p = later.pose(0.0)
+    assert (p.x, p.y) == (pytest.approx(0.3), pytest.approx(-0.4))
+    assert wrap(p.heading - 35.0) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_saved_map_then_located_by_a_scan(tmp_path):
+    cfg = Config()
+    mapper = Mapper(cfg)
+    mapper.add_scan(scan_at(Pose(0, 0, 0), cfg))
+    path = tmp_path / "map.npz"
+    mapper.save(path, imu_heading=0.0)
+    later = Mapper(cfg)
+    later.load(path, imu_heading=0.0)
+    # Restarted in about the same place (moved 15 cm, turned 5 deg).
+    truth = Pose(0.15, 0.0, 5.0)
+    stats = later.add_scan(scan_at(truth, cfg, imu_offset=5.0))
+    assert later.localized, stats
+    p = later.pose(0.0)
+    assert (p.x, p.y) == (pytest.approx(0.15, abs=0.04), pytest.approx(0.0, abs=0.04))
+    assert wrap(p.heading - 5.0) == pytest.approx(0.0, abs=1.5)

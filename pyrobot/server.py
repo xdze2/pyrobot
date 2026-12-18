@@ -24,6 +24,8 @@ WebSocket /ws protocol
     {"type": "scan"}  turn to the stops of cfg.scan_offsets_deg, collect ToF
       readings, add them to the map -> goal_done (with "match") + map
     {"type": "map_reset"}  empty map, robot back at the origin
+    {"type": "goto", "x": m, "y": m}  plan a path on the map and follow it
+      -> {"type": "route", "path": [[x, y], ...], "status": ...}, goal_done
     {"type": "reset_heading"}
     {"type": "record_start", "name": str}  /  {"type": "record_stop"}
       -> {"type": "record_saved", "path": str, "rows": n}  (JSONL on the robot)
@@ -44,6 +46,7 @@ from pyrobot.config import Config
 from pyrobot.control import Scan, Straight, Turn
 from pyrobot.hardware import Hardware, create_hardware
 from pyrobot.mapping import Mapper
+from pyrobot.navigation import Route, plan_path
 from pyrobot.recorder import Recorder
 from pyrobot.robot import Robot
 
@@ -114,6 +117,18 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
     hub = Hub()
     recorder = Recorder(cfg, robot)
     mapper = Mapper(cfg)
+    map_file = Path(cfg.map_file).expanduser()
+    if map_file.exists():
+        if mapper.load(map_file, 0.0):  # the IMU heading starts at 0
+            log.info("map loaded from %s; robot not located yet", map_file)
+        else:
+            log.warning("could not load the map in %s", map_file)
+
+    def save_map() -> None:
+        try:
+            mapper.save(map_file, imu_heading())
+        except OSError:
+            log.exception("could not save the map")
     goals = {"active": None}  # the goal object started here, for its data
 
     def imu_heading() -> float:
@@ -125,11 +140,15 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
 
     def on_goal_done(result: dict) -> None:
         goal, goals["active"] = goals["active"], None
+        if isinstance(goal, Route):
+            log.info("route %s", result)
+            hub.publish({"type": "route", "path": [], "status": result["status"]})
         if isinstance(goal, Scan) and goal.readings:
             t0 = time.monotonic()
             result = result | {"match": mapper.add_scan(goal.readings)}
             log.info("scan added in %.0f ms: %s", (time.monotonic() - t0) * 1000, result["match"])
             hub.publish(mapper.message(imu_heading()))
+            save_map()
         hub.publish({"type": "goal_done", **result})
 
     robot.on_goal_done = on_goal_done
@@ -165,10 +184,14 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
             mapper.add_frame(frame["distance"], frame["valid"], heading, 0.2)
 
     async def map_loop():
+        k = 0
         while True:
             await asyncio.sleep(1.0)
             if mapper.dirty and hub.clients:
                 hub.publish(mapper.message(imu_heading()))
+            k += 1
+            if k % 30 == 0 and hw.imu and hw.imu.state.calibrated:
+                save_map()
 
     async def marker_loop():
         """Markers in the camera image, for the page; while the robot stands
@@ -199,15 +222,20 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                 and hw.imu.state.calibrated
                 and not robot.handled
                 and robot.stopped_since is not None
-                and frame_t - robot.stopped_since > 0.5  # taken after the stop
+                and frame_t - robot.stopped_since > 0.3  # taken after the stop
                 and abs(hw.imu.state.rate) < 3.0
                 and not isinstance(goals["active"], Straight)
             )
             if still:
+                events = []
                 for i, p in poses.items():
-                    if p.distance < 3.0:
-                        mapper.see_marker(i, p.forward, p.right, hw.imu.state.heading)
-                hub.publish(mapper.landmarks_message())
+                    if p.distance < 2.5 and p.side_px > 25:
+                        events.append(mapper.see_marker(
+                            i, p.forward, p.right, hw.imu.state.heading, p.facing))
+                for e in events:
+                    if e["action"] in ("located", "moved, forgotten"):
+                        log.info("marker %s: %s", e["id"], e)
+                hub.publish(mapper.landmarks_message(events))
 
     async def state_loop():
         while True:
@@ -216,6 +244,7 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                     "type": "state",
                     **robot.state(),
                     "pose": mapper.pose(imu_heading()).as_dict(),
+                    "localized": mapper.localized,
                     "camera_fps": hub.camera_fps,
                     "clients": len(hub.clients),
                     "recording": recorder.recording,
@@ -271,6 +300,8 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
             for task in tasks:
                 task.cancel()
             robot.stop()
+            if hw.imu and hw.imu.state.calibrated:
+                save_map()
             for device in (hw.camera, hw.tof, hw.imu):
                 if device:
                     try:
@@ -331,8 +362,27 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                         h0 = hw.imu.state.heading
                         stops = [h0 + a for a in cfg.scan_offsets_deg]
                         start_goal(Scan(stops, final=h0))
+                    elif kind == "goto" and hw.imu:
+                        goal = (float(msg["x"]), float(msg["y"]))
+                        if not mapper.localized:
+                            client.push({"type": "route", "path": [], "status": "not located on the map"})
+                            continue
+                        pose = mapper.pose(hw.imu.state.heading)
+                        t0 = time.monotonic()
+                        plan = await asyncio.get_running_loop().run_in_executor(
+                            None, plan_path, mapper, (pose.x, pose.y), goal)
+                        log.info("planned in %.0f ms: %s", (time.monotonic() - t0) * 1000,
+                                 plan if isinstance(plan, str) else f"{plan.length:.2f} m")
+                        if isinstance(plan, str):
+                            client.push({"type": "route", "path": [], "status": plan})
+                            continue
+                        start_goal(Route(mapper, list(plan.waypoints), cfg))
+                        hub.publish({"type": "route", "status": "driving",
+                                     "length": round(plan.length, 2),
+                                     "path": [[pose.x, pose.y]] + [list(w) for w in plan.waypoints]})
                     elif kind == "map_reset":
                         mapper.reset()
+                        save_map()
                         hub.publish(mapper.message(imu_heading()))
                     elif kind == "reset_heading" and hw.imu:
                         mapper.heading_zeroed(hw.imu.state.heading)

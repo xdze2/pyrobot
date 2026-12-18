@@ -8,6 +8,8 @@ const ctx = overlay.getContext("2d");
 let ws = null;
 let markers = [], markersT = 0;  // ArUco markers in the latest frame
 let landmarks = [];              // markers placed on the map
+let route = [];                  // planned path, map metres
+let mapView = null;              // last drawMap transform, for clicks
 let config = { tof_fov_in_camera: [0.69, 0.91] };
 
 // ---------------------------------------------------------------- connection
@@ -30,8 +32,17 @@ function connect() {
     else if (msg.type === "state") showState(msg);
     else if (msg.type === "goal_done") showGoalDone(msg);
     else if (msg.type === "map") updateMap(msg);
+    else if (msg.type === "route") showRoute(msg);
     else if (msg.type === "markers") { markers = msg.markers; markersT = performance.now(); drawOverlay(); }
-    else if (msg.type === "landmarks") { landmarks = msg.landmarks; drawMap(); }
+    else if (msg.type === "landmarks") {
+      landmarks = msg.landmarks;
+      for (const e of msg.events || []) {
+        if (e.action === "located") $("goal").textContent = `located by marker #${e.id}`;
+        if (e.action === "moved, forgotten") $("goal").textContent = `marker #${e.id} was moved: placing it again`;
+      }
+      $("lost").hidden = msg.localized !== false;
+      drawMap();
+    }
   };
 }
 
@@ -261,6 +272,7 @@ function showState(s) {
   // Shown clockwise positive like a compass; the robot uses CCW internally.
   if (s.heading !== undefined) $("heading").textContent = `${(-s.heading).toFixed(1)}°`;
   $("lifted").hidden = !s.handled;
+  if (s.localized !== undefined) $("lost").hidden = s.localized;
   if (s.pose) { pose = s.pose; drawMap(); }
   setBar($("barL"), s.left);
   setBar($("barR"), s.right);
@@ -336,6 +348,8 @@ function showGoalDone(g) {
     text = `turn done: error ${Math.abs(g.error).toFixed(1)}° in ${g.duration}s`;
   } else if (g.kind === "straight" && g.distance !== undefined) {
     text = `straight ${g.status}: ~${Math.round(Math.abs(g.distance) * 100)} cm`;
+  } else if (g.kind === "route") {
+    text = g.status === "done" ? `arrived in ${g.duration}s` : `route ${g.status}`;
   } else if (g.kind === "scan") {
     text = `scan ${g.status}: ${g.stops} stops in ${g.duration ?? "?"}s`;
     const m = g.match;
@@ -427,6 +441,7 @@ function drawMap() {
   const scale = Math.min(w / Math.max(maxU - minU, minSpan), h / Math.max(maxV - minV, minSpan));
   const cu = (minU + maxU) / 2, cv = (minV + maxV) / 2;
   const sx = (u) => w / 2 + (u - cu) * scale, sy = (v) => h / 2 + (v - cv) * scale;
+  mapView = { w, h, cu, cv, scale, n, cell };
 
   mapCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
   mapCtx.clearRect(0, 0, w, h);
@@ -447,17 +462,54 @@ function drawMap() {
   mapCtx.imageSmoothingEnabled = false;
   mapCtx.drawImage(mapImg, sx(0), sy(0), n * scale, n * scale);
 
+  // Planned route: dashed line and a flag at the goal.
+  if (route.length > 1) {
+    mapCtx.strokeStyle = "#e0402f";
+    mapCtx.lineWidth = 2.5;
+    mapCtx.setLineDash([6, 5]);
+    mapCtx.beginPath();
+    route.forEach(([x, y], k) => {
+      const [u, v] = toPx(x, y);
+      k ? mapCtx.lineTo(sx(u), sy(v)) : mapCtx.moveTo(sx(u), sy(v));
+    });
+    mapCtx.stroke();
+    mapCtx.setLineDash([]);
+    const [gu, gv] = toPx(...route[route.length - 1]);
+    const gx = sx(gu), gy = sy(gv);
+    mapCtx.fillStyle = "#e0402f";
+    mapCtx.beginPath();
+    mapCtx.moveTo(gx, gy);
+    mapCtx.lineTo(gx, gy - 18);
+    mapCtx.lineTo(gx + 12, gy - 13);
+    mapCtx.lineTo(gx, gy - 8);
+    mapCtx.closePath();
+    mapCtx.fill();
+    mapCtx.fillRect(gx - 1, gy - 18, 2, 18);
+  }
+
   drawRobot(sx(ru), sy(rv), scale / cell);
 
-  // Landmarks: green squares with their id.
+  // Landmarks: green squares with their id (hollow while being placed),
+  // a tick for the way they face.
   mapCtx.font = "600 12px system-ui, sans-serif";
   mapCtx.textAlign = "left";
   mapCtx.textBaseline = "middle";
   for (const m of landmarks) {
     const [u, v] = toPx(m.x, m.y);
     const x = sx(u), y = sy(v);
-    mapCtx.fillStyle = "#1f9d5c";
-    mapCtx.fillRect(x - 6, y - 6, 12, 12);
+    const f = ((m.facing || 0) * Math.PI) / 180;  // CCW from map +x (up)
+    mapCtx.strokeStyle = "#1f9d5c";
+    mapCtx.lineWidth = 2;
+    mapCtx.beginPath();
+    mapCtx.moveTo(x, y);
+    mapCtx.lineTo(x - Math.sin(f) * 14, y - Math.cos(f) * 14);
+    mapCtx.stroke();
+    if (m.anchored) {
+      mapCtx.fillStyle = "#1f9d5c";
+      mapCtx.fillRect(x - 6, y - 6, 12, 12);
+    } else {
+      mapCtx.strokeRect(x - 5, y - 5, 10, 10);
+    }
     mapCtx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--text");
     mapCtx.fillText(`#${m.id}`, x + 9, y);
   }
@@ -543,6 +595,25 @@ function drawRobot(x, y, pxPerM) {
   c.restore();
 }
 window.addEventListener("resize", drawMap);
+
+// Click on the map: go there.
+mapCanvas.addEventListener("click", (e) => {
+  if (!mapView) return;
+  const r = mapCanvas.getBoundingClientRect();
+  const { w, h, cu, cv, scale, n, cell } = mapView;
+  const u = cu + (e.clientX - r.left - w / 2) / scale;
+  const v = cv + (e.clientY - r.top - h / 2) / scale;
+  const x = (n / 2 - v) * cell, y = (n / 2 - u) * cell;
+  send({ type: "goto", x, y });
+  $("goal").textContent = "planning…";
+});
+
+function showRoute(msg) {
+  route = msg.path || [];
+  if (msg.status === "driving") $("goal").textContent = `driving ${Math.round(msg.length * 100)} cm…`;
+  else if (msg.status && msg.status !== "done") $("goal").textContent = `go to: ${msg.status}`;
+  drawMap();
+}
 
 $("scan").addEventListener("click", () => {
   send({ type: "scan" });

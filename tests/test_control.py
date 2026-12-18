@@ -246,3 +246,57 @@ def test_straight_cancelled_by_drive():
     assert motors.left > 0 and motors.right > 0
     robot.drive(0, 0)
     assert done[-1]["kind"] == "straight" and done[-1]["status"] == "manual"
+
+
+class ModelImu:
+    """IMU interface over a DriveModel."""
+
+    def __init__(self, model):
+        from pyrobot.hardware.imu import ImuState
+
+        self._cls, self.model = ImuState, model
+        self.state = ImuState(0.0, model.heading, model.rate, 0.0, True)
+
+    def refresh(self, t):
+        self.state = self._cls(t, self.model.heading, self.model.rate, 0.0, True)
+
+    def set_motors_stopped(self, stopped):
+        pass
+
+
+def drive_by_hand(turn_at=None, seconds=2.0):
+    """The page's 10 Hz drive commands, the 50 Hz control loop, the robot
+    with a weak right wheel."""
+    model = DriveModel(0.0, weak=0.3)
+    imu = ModelImu(model)
+    now = [0.0]
+    motors = SimMotors()
+    robot = Robot(motors, Config(), clock=lambda: now[0], imu=imu)
+    headings = []
+    for k in range(int(seconds / 0.02)):
+        t = k * 0.02
+        now[0] = t
+        imu.refresh(t)
+        if k % 5 == 0:  # page: every 100 ms
+            turning = turn_at is not None and turn_at[0] <= t < turn_at[1]
+            robot.drive(0.6, 0.3 if turning else 0.0)
+        robot.control_step()
+        for _ in range(4):
+            model.step(motors.left, motors.right, 0.005)
+        headings.append(model.heading)
+    return headings
+
+
+def test_manual_driving_holds_the_heading():
+    headings = drive_by_hand()
+    # Open loop this model curves > 8 deg in 2 s (test above).
+    assert max(abs(h) for h in headings) < 2.0
+    assert abs(headings[-1]) < 1.0
+
+
+def test_turning_by_hand_releases_the_hold():
+    headings = drive_by_hand(turn_at=(1.0, 1.5), seconds=3.0)
+    turned = headings[int(1.5 / 0.02)]
+    assert turned < -5  # the turn (right) happened
+    # Afterwards, the new heading is held (not pulled back to 0).
+    assert abs(headings[-1] - turned) < 3.0
