@@ -46,7 +46,16 @@
         <div class="wheel"><span>R</span><div class="bar"><i id="barR"></i></div></div>
       </div>
 
-      <label class="row check"><input id="showTof" type="checkbox" checked> time-of-flight overlay</label>
+      <label class="row">distance overlay
+        <select id="tofMode">
+          <option value="heat" selected>heatmap</option>
+          <option value="numbers">numbers (cm)</option>
+          <option value="off">off</option>
+        </select>
+      </label>
+      <div class="legend" id="legend">
+        <span>near</span><i></i><span>2 m+</span>
+      </div>
 
       <p class="help">Drive with <kbd>W A S D</kbd>, the arrow keys or <kbd>I J K L</kbd>.
         The robot stops when you release the keys or lose the connection.</p>

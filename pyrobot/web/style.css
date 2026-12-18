@@ -75,6 +75,7 @@ main {
   position: absolute; inset: 0; display: grid; place-items: center;
   color: #888; font-size: 14px;
 }
+.nocam[hidden], .legend[hidden] { display: none; }
 
 .panel {
   background: var(--surface);
@@ -111,7 +112,17 @@ main {
 .row { display: flex; align-items: center; gap: 10px; font-size: 14px; }
 .row input[type=range] { flex: 1; }
 .row output { width: 3em; text-align: right; font-variant-numeric: tabular-nums; }
-.check { cursor: pointer; }
+.row select {
+  margin-left: auto; font: inherit; padding: 2px 6px;
+  background: var(--bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 6px;
+}
+.legend { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.legend i {
+  flex: 1; height: 8px; border-radius: 4px; border: 1px solid var(--border);
+  background: linear-gradient(to right,
+    rgba(235, 50, 40, .85), rgba(245, 150, 40, .6), rgba(240, 220, 60, .3), rgba(240, 220, 60, 0));
+}
 
 .wheels { display: flex; flex-direction: column; gap: 6px; }
 .wheel { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }

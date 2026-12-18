@@ -7,7 +7,6 @@ const ctx = overlay.getContext("2d");
 
 let ws = null;
 let config = { tof_fov_in_camera: [0.69, 0.91] };
-let lastTof = null;
 
 // ---------------------------------------------------------------- connection
 
@@ -25,7 +24,7 @@ function connect() {
     if (event.data instanceof Blob) return showFrame(event.data);
     const msg = JSON.parse(event.data);
     if (msg.type === "hello") config = msg.config;
-    else if (msg.type === "tof") { lastTof = msg; drawOverlay(); }
+    else if (msg.type === "tof") updateTof(msg);
     else if (msg.type === "state") showState(msg);
   };
 }
@@ -54,6 +53,40 @@ function showFrame(blob) {
 }
 
 // ---------------------------------------------------------------- overlay
+//
+// Raw ToF frames jitter by a few cm and zones drop in and out, so each zone
+// is smoothed over time and kept for a few frames when it goes invalid.
+
+const NEAR_MM = 150, FAR_MM = 2000;  // colour scale; farther is transparent
+const DROP_AFTER = 5;                // invalid frames before a zone is hidden
+const smooth = new Array(64).fill(null);
+const invalidCount = new Array(64).fill(0);
+let haveTof = false;
+
+function isFloor(i) {
+  // Low rows see the floor; only readings closer than it are obstacles.
+  const floor = (config.tof_floor_mm || [])[Math.floor(i / 8)];
+  return Boolean(floor) && smooth[i] >= 0.85 * floor;
+}
+
+function updateTof(msg) {
+  for (let i = 0; i < 64; i++) {
+    if (msg.valid[i]) {
+      const d = msg.distance[i];
+      if (smooth[i] === null) smooth[i] = d;
+      else {
+        // Follow big changes fast (something moved), filter small jitter.
+        const a = Math.abs(d - smooth[i]) > 250 ? 0.6 : 0.25;
+        smooth[i] += a * (d - smooth[i]);
+      }
+      invalidCount[i] = 0;
+    } else if (++invalidCount[i] > DROP_AFTER) {
+      smooth[i] = null;
+    }
+  }
+  haveTof = true;
+  drawOverlay();
+}
 
 function imageRect() {
   // Where the 4:3 image is drawn inside the element (object-fit: contain).
@@ -63,11 +96,34 @@ function imageRect() {
   return { x: (w - iw) / 2, y: (h - ih) / 2, w: iw, h: ih };
 }
 
-function distanceColor(mm, alpha) {
-  // Near = red, far = blue.
-  const k = Math.min(1, Math.max(0, mm / 2000));
-  return `hsla(${Math.round(k * 220)}, 85%, 55%, ${alpha})`;
+const RAMP = [ // k (0 = near, 1 = far) -> rgb, same as the legend
+  [0.0, [235, 50, 40]],
+  [0.35, [245, 150, 40]],
+  [0.7, [240, 220, 60]],
+  [1.0, [240, 220, 60]],
+];
+
+function nearness(mm) {
+  return Math.min(1, Math.max(0, (mm - NEAR_MM) / (FAR_MM - NEAR_MM)));
 }
+
+function rampRgb(k) {
+  for (let j = 1; j < RAMP.length; j++) {
+    const [k1, c1] = RAMP[j];
+    if (k <= k1) {
+      const [k0, c0] = RAMP[j - 1];
+      const t = (k - k0) / (k1 - k0);
+      return c0.map((v, n) => Math.round(v + t * (c1[n] - v)));
+    }
+  }
+  return RAMP[RAMP.length - 1][1];
+}
+
+// 8x8 offscreen image, scaled up with smoothing into a soft heatmap.
+const heat = document.createElement("canvas");
+heat.width = heat.height = 8;
+const heatCtx = heat.getContext("2d");
+const heatPixels = heatCtx.createImageData(8, 8);
 
 function drawOverlay() {
   const dpr = window.devicePixelRatio || 1;
@@ -78,33 +134,80 @@ function drawOverlay() {
   }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
-  if (!lastTof || !$("showTof").checked) return;
+  const mode = $("tofMode").value;
+  $("legend").hidden = mode !== "heat";
+  if (!haveTof || mode === "off") return;
 
   const r = imageRect();
   const [fx, fy] = config.tof_fov_in_camera;
   const gw = r.w * fx, gh = r.h * fy;
   const gx = r.x + (r.w - gw) / 2, gy = r.y + (r.h - gh) / 2;
   const cw = gw / 8, ch = gh / 8;
+  const centre = (i) => [gx + (i % 8 + 0.5) * cw, gy + (Math.floor(i / 8) + 0.5) * ch];
 
-  ctx.font = `${Math.max(9, Math.min(13, cw / 4))}px ui-monospace, monospace`;
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  for (let i = 0; i < 64; i++) {
-    const x = gx + (i % 8) * cw, y = gy + Math.floor(i / 8) * ch;
-    if (!lastTof.valid[i]) continue;
-    const mm = lastTof.distance[i];
-    ctx.fillStyle = distanceColor(mm, 0.28);
-    ctx.fillRect(x + 1, y + 1, cw - 2, ch - 2);
-    if (cw > 34) {
-      ctx.fillStyle = "rgba(255,255,255,0.9)";
-      ctx.fillText((mm / 10).toFixed(0), x + cw / 2, y + ch / 2);
+  // Sensor field of view.
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = "rgba(255,255,255,0.3)";
+  ctx.strokeRect(gx, gy, gw, gh);
+  ctx.setLineDash([]);
+
+  if (mode === "heat") {
+    const px = heatPixels.data;
+    for (let i = 0; i < 64; i++) {
+      const hidden = smooth[i] === null || isFloor(i);
+      const k = hidden ? 1 : nearness(smooth[i]);
+      const [cr, cg, cb] = rampRgb(k);
+      px.set([cr, cg, cb, hidden ? 0 : Math.round(215 * (1 - k) ** 1.4)], i * 4);
+    }
+    heatCtx.putImageData(heatPixels, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(heat, gx, gy, gw, gh);
+  } else {
+    ctx.font = `600 ${Math.max(10, Math.min(15, cw / 3.2))}px ui-monospace, monospace`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "rgba(0,0,0,0.75)";
+    for (let i = 0; i < 64; i++) {
+      if (smooth[i] === null) continue;
+      const [x, y] = centre(i);
+      const [cr, cg, cb] = rampRgb(nearness(smooth[i]));
+      const text = Math.round(smooth[i] / 10).toString();
+      ctx.strokeText(text, x, y);
+      ctx.fillStyle = isFloor(i) ? "rgba(200,200,200,0.55)" : `rgb(${cr},${cg},${cb})`;
+      ctx.fillText(text, x, y);
     }
   }
-  ctx.strokeStyle = "rgba(255,255,255,0.35)";
-  ctx.strokeRect(gx, gy, gw, gh);
+
+  // Nearest obstacle: one stable label instead of 64 changing numbers.
+  let nearest = -1;
+  for (let i = 0; i < 64; i++) {
+    if (smooth[i] === null || isFloor(i)) continue;
+    if (nearest < 0 || smooth[i] < smooth[nearest]) nearest = i;
+  }
+  if (mode === "heat" && nearest >= 0) {
+    const [x, y] = centre(nearest);
+    const label = `${Math.round(smooth[nearest] / 10)} cm`;
+    ctx.font = "600 13px system-ui, sans-serif";
+    const tw = ctx.measureText(label).width;
+    ctx.beginPath();
+    ctx.arc(x, y, 5, 0, 2 * Math.PI);
+    ctx.fillStyle = "#fff";
+    ctx.fill();
+    const bx = Math.min(x + 10, r.x + r.w - tw - 14), by = y - 11;
+    ctx.fillStyle = "rgba(0,0,0,0.65)";
+    ctx.beginPath();
+    ctx.roundRect(bx, by, tw + 12, 22, 11);
+    ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, bx + 6, y);
+  }
 }
 window.addEventListener("resize", drawOverlay);
-$("showTof").addEventListener("change", drawOverlay);
+$("tofMode").addEventListener("change", drawOverlay);
 
 // ---------------------------------------------------------------- state
 

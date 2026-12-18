@@ -8,12 +8,30 @@ Raspberry on wheels: a Pimoroni Trilobot (Raspberry Pi 4) driven from a web page
 
 | Part | Interface |
 |---|---|
-| 2 DC motors, DRV8833 H-bridge | GPIO 26 (enable), 8, 9, 10, 11 |
-| VL53L5CX 8x8 time-of-flight | I2C `0x29` |
-| Camera Module v2 (IMX219) | CSI |
+| 2 DC motors (no encoders), DRV8833 H-bridge | GPIO 26 (enable), 8, 9, 10, 11 |
+| Rear caster wheel (keeps the robot level) | |
+| VL53L5CX 8x8 time-of-flight, ~11 cm above the floor | I2C `0x29` |
+| Camera Module v2 NoIR (IMX219) | CSI |
 | MPU6050 IMU | I2C `0x68` |
 | SN3218 underlighting LEDs | I2C `0x54` |
 | HC-SR04 sonar | GPIO 13 (trig), 25 (echo) |
+
+## Control page
+
+http://bird.local:8000
+
+- Live camera (800x600, 20 fps, hardware JPEG, NoIR tuning).
+- Distance overlay from the time-of-flight sensor, smoothed over time:
+  heatmap (only near things coloured, nearest obstacle labelled),
+  numbers in cm, or off.
+- Drive with `W A S D`, `Z Q S D`, the arrow keys, `I J K L`, or the on-screen
+  pad; power slider (keep it low on a short cable).
+
+The ToF grid is placed on the image from the datasheet fields of view
+(`tof_fov_in_camera`), centred, without a measured calibration: good to
+about one zone (~5.6°). Its two bottom rows see the floor; the floor
+distances in `tof_floor_mm` (measured on a flat floor) keep it from being
+shown as an obstacle. Re-measure them if the sensor mounting changes.
 
 ## Layout
 

@@ -38,3 +38,7 @@ class Config:
     # Part of the camera image covered by the ToF field of view
     # (tan(45°/2) / tan(62.2°/2), tan(45°/2) / tan(48.8°/2)).
     tof_fov_in_camera: tuple[float, float] = (0.69, 0.91)
+    # The sensor sits ~11 cm above the ground, so its lowest rows see the
+    # floor. Floor distance per row (0 = sees no floor), measured on a flat
+    # floor; a reading at >= 85% of it is floor, not an obstacle.
+    tof_floor_mm: tuple[int, ...] = (0, 0, 0, 0, 0, 0, 490, 350)
