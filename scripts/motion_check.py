@@ -44,7 +44,12 @@ async def run(url: str, steps: list) -> list[dict]:
                     elif d["type"] == "goal_done":
                         await events.put(d)
 
-        task = asyncio.create_task(reader())
+        async def pinger():  # goals stop when their client goes silent
+            while True:
+                await ws.send(json.dumps({"type": "ping"}))
+                await asyncio.sleep(0.2)
+
+        tasks = [asyncio.create_task(reader()), asyncio.create_task(pinger())]
 
         async def look(step):
             await asyncio.sleep(0.4)  # robot settled, fresh frames
@@ -87,7 +92,8 @@ async def run(url: str, steps: list) -> list[dict]:
                     t += 0.05
                 await ws.send(json.dumps({"type": "stop"}))
             await look(step)
-        task.cancel()
+        for task in tasks:
+            task.cancel()
     return log
 
 

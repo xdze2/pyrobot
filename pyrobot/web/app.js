@@ -38,6 +38,7 @@ function connect() {
       landmarks = msg.landmarks;
       for (const e of msg.events || []) {
         if (e.action === "located") $("goal").textContent = `located by marker #${e.id}`;
+        if (e.action === "lost") $("goal").textContent = "position lost: locating again";
         if (e.action === "moved, forgotten") $("goal").textContent = `marker #${e.id} was moved: placing it again`;
       }
       $("lost").hidden = msg.localized !== false;
@@ -308,6 +309,9 @@ function tick() {
   }
 }
 setInterval(tick, 100); // faster than the server's 300 ms safety timeout
+// Sign of life: turns, scans and routes stop after 1 s without it, so also
+// when the page is hidden.
+setInterval(() => { if (!document.hidden) send({ type: "ping" }); }, 200);
 
 function press(key) { if (!held.has(key)) { held.add(key); tick(); } }
 function release(key) { if (held.delete(key)) tick(); }

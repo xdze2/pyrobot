@@ -154,6 +154,11 @@ class Imu:
         elif self._still_since is None:
             self._still_since = time.monotonic()
 
+    def _motors_still(self, t: float) -> bool:
+        # One read: the event loop may clear it at any moment.
+        since = self._still_since
+        return since is not None and t - since > 0.5
+
     def reset_heading(self) -> None:
         self._reset_requested = True
 
@@ -227,9 +232,7 @@ class Imu:
                 heading, self._reset_requested = 0.0, False
 
             handled = handling.update(t, acc, gyro, up)
-            still = (
-                not handled and self._still_since is not None and t - self._still_since > 0.5
-            )
+            still = not handled and self._motors_still(t)
             new_bias = tracker.add(t, raw, bias, still)
             if new_bias is not None:
                 bias = 0.7 * bias + 0.3 * new_bias  # move gently

@@ -1,11 +1,14 @@
 """Drive commands, closed-loop goals and the safety stop (watchdog)."""
 
 import asyncio
+import logging
 import time
 from typing import Callable
 
 from pyrobot.config import Config
 from pyrobot.control import DriveGains, wrap180
+
+log = logging.getLogger(__name__)
 
 
 def mix(speed: float, turn: float) -> tuple[float, float]:
@@ -29,6 +32,8 @@ class Robot:
         self._cfg = cfg
         self._clock = clock
         self._last_command = -float("inf")
+        self._last_contact = -float("inf")  # sign of life from the goal's owner
+        self._last_control = -float("inf")  # last control_step()
         self.left = 0.0
         self.right = 0.0
         self.watchdog_stops = 0
@@ -44,6 +49,19 @@ class Robot:
         """Lifted or tilted (from the IMU): the wheels must not turn."""
         return self.imu is not None and self.imu.state.handled
 
+    @property
+    def imu_ready(self) -> bool:
+        """The heading is calibrated and fresh (the IMU still answers)."""
+        if self.imu is None:
+            return False
+        s = self.imu.state
+        return s.calibrated and self._clock() - s.t <= self._cfg.imu_timeout_s
+
+    def heartbeat(self) -> None:
+        """Whoever started the goal is still there; must be repeated more
+        often than `contact_timeout_s`, or the goal is stopped."""
+        self._last_contact = self._clock()
+
     def drive(self, speed: float, turn: float) -> None:
         """Must be repeated more often than `command_timeout_s`.
 
@@ -55,8 +73,7 @@ class Robot:
             self._set(0.0, 0.0)
             return
         self._last_command = self._clock()
-        imu_ready = self.imu is not None and self.imu.state.calibrated
-        if turn == 0 and speed != 0 and imu_ready:
+        if turn == 0 and speed != 0 and self.imu_ready:
             power = max(-1.0, min(1.0, speed)) * self._cfg.max_power
             if self._hold is None or (self._hold["power"] > 0) != (power > 0):
                 self._hold = {"heading": self.imu.state.heading, "integral": 0.0,
@@ -90,11 +107,12 @@ class Robot:
 
     def start_goal(self, goal) -> None:
         self._hold = None
-        if self.imu is None or not self.imu.state.calibrated:
+        if not self.imu_ready:
             raise RuntimeError("no heading: the IMU is not ready")
         if self.handled:
             raise RuntimeError("the robot is lifted or tilted")
         self.cancel_goal("replaced")
+        self._last_contact = self._last_control = self._clock()
         self.goal = goal
 
     def cancel_goal(self, reason: str) -> None:
@@ -108,6 +126,7 @@ class Robot:
         self._goal_done(result)
 
     def control_step(self) -> None:
+        self._last_control = self._clock()
         if self.handled:
             if self.goal is not None:
                 self.cancel_goal("lifted")
@@ -115,8 +134,13 @@ class Robot:
                 self._set(0.0, 0.0)
             return
         if self.goal is None:
+            if self._hold is not None and not self.imu_ready:
+                self._hold = None  # no heading to hold any more
             if self._hold is not None and (self.left or self.right):
                 self._apply_hold()  # between the page's drive commands
+            return
+        if not self.imu_ready:
+            self.cancel_goal("imu lost")
             return
         s = self.imu.state
         out = self.goal.update(s.heading, s.rate, self._clock())
@@ -132,17 +156,45 @@ class Robot:
     async def control_loop(self) -> None:
         period = 1 / self._cfg.control_rate_hz
         while True:
-            self.control_step()
+            try:
+                self.control_step()
+            except Exception:
+                log.exception("control step failed, stopping")
+                self._abort()
             await asyncio.sleep(period)
+
+    def _abort(self) -> None:
+        """Drop the goal after an error, without calling into it again."""
+        goal, self.goal = self.goal, None
+        self._hold = None
+        try:
+            self._set(0.0, 0.0)
+        except Exception:
+            log.exception("could not stop the motors")
+        if goal is not None:
+            self._goal_done({"kind": goal.kind, "status": "error"})
 
     def _goal_done(self, result: dict) -> None:
         if self.on_goal_done is not None:
-            self.on_goal_done(result)
+            try:
+                self.on_goal_done(result)
+            except Exception:  # reporting must never get in the way of stopping
+                log.exception("goal report failed")
 
     def check_watchdog(self) -> bool:
-        """Stop if moving without a fresh command. True if it stopped."""
+        """Stop if moving without a fresh command, or if a goal runs without
+        its owner or the control loop. True if it stopped."""
         if self.goal is not None:
-            return False  # goals have their own timeout
+            now = self._clock()
+            if now - self._last_control > self._cfg.control_timeout_s:
+                reason = "control loop stopped"
+            elif now - self._last_contact > self._cfg.contact_timeout_s:
+                reason = "connection lost"
+            else:
+                return False
+            self.cancel_goal(reason)
+            self.watchdog_stops += 1
+            return True
         moving = self.left != 0.0 or self.right != 0.0
         if moving and self._clock() - self._last_command > self._cfg.command_timeout_s:
             self.stop()

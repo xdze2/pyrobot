@@ -57,11 +57,22 @@ class Tof:
             log.exception("time-of-flight init failed")
             return
 
+        failing = False
         while self._running:
-            if not sensor.data_ready():
-                time.sleep(0.005)
+            try:
+                if not sensor.data_ready():
+                    time.sleep(0.005)
+                    continue
+                data = sensor.get_data()
+            except Exception:  # I2C glitch: keep trying
+                if not failing:
+                    log.exception("time-of-flight read error, retrying")
+                failing = True
+                time.sleep(0.05)
                 continue
-            data = sensor.get_data()
+            if failing:
+                log.info("time-of-flight reads work again")
+                failing = False
             on_frame(
                 {
                     "t": time.monotonic(),

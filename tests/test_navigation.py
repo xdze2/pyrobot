@@ -47,6 +47,7 @@ def test_route_drives_to_the_goal():
     route = Route(mapper, [(0.3, 0.25)], cfg)
     t, dt = 0.0, 0.02
     while t < 60:
+        route.on_tof({"distance": [0] * 64, "valid": [False] * 64})  # nothing in sight
         out = route.update(model.heading, model.rate, t)
         if out is None:
             break

@@ -98,7 +98,7 @@ class SimImu:
         self._heading = 0.0
         self._rate = 0.0
         self._last = time.monotonic()
-        self.state = ImuState(calibrated=True)
+        self.state = ImuState(self._last, calibrated=True)
 
     def start(self) -> None:
         self._last = time.monotonic()

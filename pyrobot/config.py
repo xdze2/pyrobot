@@ -24,6 +24,12 @@ class Config:
     pwm_frequency_hz: int = 200
     max_power: float = 0.8  # cap on wheel power, 0..1
     command_timeout_s: float = 0.3  # motors stop if no command for this long
+    # Closed-loop goals stop when the page that started them goes silent...
+    contact_timeout_s: float = 1.0
+    # ... when the control loop itself stops running...
+    control_timeout_s: float = 1.0
+    # ... or when the gyro heading is older than this.
+    imu_timeout_s: float = 0.3
 
     # --- Camera (IMX219). The 1640x1232 sensor mode has the full field of
     # view, so the v1 full-resolution calibration still applies (scaled).

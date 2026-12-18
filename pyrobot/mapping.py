@@ -20,6 +20,7 @@ Frames: x forward at the map's heading 0, y to the left, heading CCW (deg).
 
 import base64
 import json
+import logging
 import math
 import time
 from dataclasses import dataclass
@@ -28,6 +29,9 @@ from pathlib import Path
 import numpy as np
 
 from pyrobot.config import Config
+
+log = logging.getLogger(__name__)
+
 
 def wrap_deg(a: float) -> float:
     return (a + 180.0) % 360.0 - 180.0
@@ -321,13 +325,25 @@ class Mapper:
         self.scans = 0
         self.last_match: dict | None = None
         self.landmarks: dict[int, "Landmark"] = {}
-        # False after loading a saved map, until a marker or a clear scan
-        # match says where the robot is; meanwhile nothing is added.
+        # False after loading a saved map or being carried, until a marker or
+        # a clear scan match says where the robot is; meanwhile nothing is added.
         self.localized = True
+        # Driven since a scan or a marker last confirmed the position.
+        self.unconfirmed_m = 0.0
         self.dirty = False  # grid changed since the last map message
 
     def pose(self, imu_heading: float) -> Pose:
         return Pose(self.x, self.y, imu_heading + self.heading_offset)
+
+    def carried(self) -> None:
+        """The robot was lifted: it may be put down anywhere."""
+        if self.grid.occupied_cells >= self.MIN_OCCUPIED_TO_MATCH or any(
+            m.anchored for m in self.landmarks.values()
+        ):
+            self.localized = False
+        else:  # too little on the map to find itself again: start over
+            self.reset()
+            self.dirty = True
 
     def heading_zeroed(self, old_imu_heading: float) -> None:
         """The IMU heading was reset to 0: keep the map consistent."""
@@ -362,6 +378,7 @@ class Mapper:
         a = math.radians(imu_heading + self.heading_offset)
         self.x += distance * math.cos(a)
         self.y += distance * math.sin(a)
+        self.unconfirmed_m += abs(distance)
 
     def add_scan(self, readings: list[tuple[float, list, list]], match=True) -> dict:
         """`readings`: (imu heading, distance[64], valid[64]) per stop."""
@@ -385,6 +402,7 @@ class Mapper:
                     self.x, self.y = corrected.x, corrected.y
                     self.heading_offset += corrected.heading - pose.heading
                     self.localized = True
+                    self.unconfirmed_m = 0.0
                     stats["reason"] = "located on the saved map"
             if not self.localized:
                 self.last_match = {"matched": False, "reason": "not located: no clear fit, look for a marker"}
@@ -397,6 +415,7 @@ class Mapper:
             if good:
                 self.x, self.y = corrected.x, corrected.y
                 self.heading_offset += corrected.heading - pose.heading
+                self.unconfirmed_m = 0.0
             else:
                 stats = stats | {"matched": False, "reason": "weak match, kept dead reckoning"}
         for h, distance, valid in readings:
@@ -412,7 +431,10 @@ class Mapper:
     # disagreement beyond which a sighting is ignored.
     FREEZE_SIGHTINGS = 5
     OUTLIER_M, OUTLIER_DEG = 0.30, 15.0
-    MOVED_AFTER = 20  # consecutive outliers: the marker was moved
+    MOVED_AFTER = 20  # consecutive outliers: the marker moved, or we are lost
+    # Dead reckoning (±6 %, more with slip) can not be OUTLIER_M off before
+    # this distance: the marker was moved. Beyond it, doubt the robot instead.
+    TRUSTED_M = 1.5
 
     def _marker_in_map(self, pose: Pose, forward: float, right: float, facing: float):
         a = math.radians(pose.heading)
@@ -455,16 +477,22 @@ class Mapper:
             self.x, self.y = seen.x, seen.y
             self.heading_offset += dh
             self.localized = True
+            self.unconfirmed_m = 0.0
             mark.outliers = 0
             return {"id": marker_id, "action": "located", "shift_m": [round(dx, 3), round(dy, 3)],
                     "turn_deg": round(dh, 1)}
         if math.hypot(dx, dy) > self.OUTLIER_M or abs(dh) > self.OUTLIER_DEG:
             mark.outliers += 1
+            if mark.outliers >= self.MOVED_AFTER and self.unconfirmed_m > self.TRUSTED_M:
+                mark.outliers = 0
+                self.localized = False  # the next sighting locates the robot
+                return {"id": marker_id, "action": "lost"}
             if mark.outliers >= self.MOVED_AFTER:  # moved: place it again
                 del self.landmarks[marker_id]
                 return {"id": marker_id, "action": "moved, forgotten"}
             return {"id": marker_id, "action": "outlier"}
         mark.outliers = 0
+        self.unconfirmed_m = 0.0
         # Pull part-way: near markers more; the heading gently (the gyro
         # is better over short times, the marker's angle is noisy).
         k = 0.25 * min(1.0, (0.8 / max(dist, 0.8)) ** 2)
@@ -502,12 +530,18 @@ class Mapper:
         """Load a saved map. The robot may have been moved since: its saved
         pose is only a guess until a marker or a scan confirms it."""
         try:
-            data = np.load(path)
-            meta = json.loads(str(data["meta"]))
-        except (OSError, ValueError, KeyError):
+            with np.load(path) as data:
+                self._restore(data, imu_heading)
+            return True
+        except Exception:  # damaged (power cut while saving) or another format
+            log.exception("unreadable map file %s", path)
+            self.reset()
             return False
+
+    def _restore(self, data, imu_heading: float) -> None:
+        meta = json.loads(str(data["meta"]))
         if meta["size"] != self.grid.size or meta["cell_m"] != self.grid.cell:
-            return False
+            raise ValueError("saved with another map size")
         self.reset()
         self.grid.logodds[:] = data["logodds"]
         self.grid.overhead[:] = data["overhead"]
@@ -520,7 +554,6 @@ class Mapper:
         self.x, self.y = p["x"], p["y"]
         self.heading_offset = p["heading"] - imu_heading
         self.localized = False
-        return True
 
     def message(self, imu_heading: float) -> dict:
         self.dirty = False

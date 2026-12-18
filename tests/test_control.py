@@ -99,6 +99,7 @@ def test_turn_times_out_when_too_slow():
 
 class FakeImu:
     class state:
+        t = math.inf  # always fresh
         calibrated = True
         heading = 0.0
         rate = 0.0
@@ -131,6 +132,7 @@ def test_turn_over_websocket_with_sim():
         deadline = time.monotonic() + 6
         while time.monotonic() < deadline:
             msg = ws.receive_json()
+            ws.send_json({"type": "ping"})
             if msg["type"] == "goal_done":
                 break
         assert msg["type"] == "goal_done" and msg["status"] == "done", msg

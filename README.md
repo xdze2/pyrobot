@@ -53,7 +53,8 @@ A top-down occupancy grid (2.5 cm cells, `pyrobot/mapping.py`):
 - markers (`scripts/camera/make_boards.py`, landmarks 24 32 5 9 45 46) seen
   while the robot stands still are placed on the map.
 
-The map lives in memory: a restart (or a deploy) clears it. Known issue:
+The map is saved on the robot (`~/pyrobot-maps/map.npz`) and loaded at
+start-up; an unreadable file is set aside as `map.npz.bad`. Known issue:
 some tall walls also show as covered when only the sensor's top rows get
 an echo.
 
@@ -124,3 +125,10 @@ python3 -m venv --system-site-packages ~/venv
 ## Safety
 The browser repeats drive commands every 100 ms; the robot stops if none
 arrives for 300 ms, when the page loses focus, or when the connection drops.
+
+Turns, scans and routes stop when the page that started them is silent for
+1 s (connection lost, page hidden or closed), when the gyro stops answering,
+or on any error in the control loop. Routes also stop without ToF frames.
+
+Lifting the robot makes its position on the map unknown: show it a known
+marker, or press scan near the place it was lifted from.

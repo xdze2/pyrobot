@@ -17,6 +17,8 @@ WebSocket /ws protocol
   client -> server
     {"type": "drive", "speed": -1..1, "turn": -1..1}  repeat every ~100 ms
     {"type": "stop"}
+    {"type": "ping"}  repeat every ~200 ms: a goal (turn, scan, goto...) stops
+      when the client that started it is silent for contact_timeout_s
     {"type": "turn", "angle": deg}  turn in place, CCW positive; cancelled
       by any drive/stop -> {"type": "goal_done", "status": "done"|"timeout"|...}
     {"type": "straight", "distance": m}  drive straight (max 1 m), negative =
@@ -122,21 +124,28 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
         if mapper.load(map_file, 0.0):  # the IMU heading starts at 0
             log.info("map loaded from %s; robot not located yet", map_file)
         else:
-            log.warning("could not load the map in %s", map_file)
+            bad = map_file.with_name(map_file.name + ".bad")
+            log.warning("starting with an empty map; the old file is kept as %s", bad)
+            try:
+                map_file.replace(bad)
+            except OSError:
+                log.exception("could not set the old map aside")
 
     def save_map() -> None:
         try:
             mapper.save(map_file, imu_heading())
         except OSError:
             log.exception("could not save the map")
-    goals = {"active": None}  # the goal object started here, for its data
+
+    # The goal object started here, for its data, and the client behind it.
+    goals = {"active": None, "owner": None}
 
     def imu_heading() -> float:
         return hw.imu.state.heading if hw.imu else 0.0
 
-    def start_goal(goal) -> None:
+    def start_goal(goal, owner: Client) -> None:
         robot.start_goal(goal)  # cancels (and reports) the previous one first
-        goals["active"] = goal
+        goals["active"], goals["owner"] = goal, owner
 
     def on_goal_done(result: dict) -> None:
         goal, goals["active"] = goals["active"], None
@@ -157,11 +166,17 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
         """Dead reckoning from the wheel powers, whatever drives them."""
         period = 1 / cfg.control_rate_hz
         last = time.monotonic()
+        was_handled = False
         while True:
             await asyncio.sleep(period)
             now = time.monotonic()
             dt, last = now - last, now
-            if hw.imu and hw.imu.state.calibrated and not robot.handled:
+            handled = robot.handled
+            if handled and not was_handled:
+                mapper.carried()
+                log.info("robot lifted: position on the map unknown")
+            was_handled = handled
+            if robot.imu_ready and not handled:
                 mapper.odometry(robot.left, robot.right, hw.imu.state.heading, min(dt, 0.1))
 
     live = {"stop": None, "t": 0.0}
@@ -169,7 +184,7 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
     def map_frame(frame: dict) -> None:
         """Single ToF frames between scans: once per stop when still (full
         trust in the pose), weakly at 5 Hz while moving (estimated pose)."""
-        if not (hw.imu and hw.imu.state.calibrated) or robot.handled:
+        if not robot.imu_ready or robot.handled:
             return
         if isinstance(robot.goal, Scan):
             return  # the scan adds its own, matched, readings
@@ -218,8 +233,7 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
             ]})
             still = (
                 poses
-                and hw.imu is not None
-                and hw.imu.state.calibrated
+                and robot.imu_ready
                 and not robot.handled
                 and robot.stopped_since is not None
                 and frame_t - robot.stopped_since > 0.3  # taken after the stop
@@ -233,7 +247,7 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                         events.append(mapper.see_marker(
                             i, p.forward, p.right, hw.imu.state.heading, p.facing))
                 for e in events:
-                    if e["action"] in ("located", "moved, forgotten"):
+                    if e["action"] in ("located", "lost", "moved, forgotten"):
                         log.info("marker %s: %s", e["id"], e)
                 hub.publish(mapper.landmarks_message(events))
 
@@ -251,6 +265,17 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                 }
             )
             await asyncio.sleep(0.2)
+
+    async def keep_running(name: str, loop_fn, stop_robot: bool) -> None:
+        """Restart a background loop that crashed, instead of losing it."""
+        while True:
+            try:
+                return await loop_fn()
+            except Exception:
+                log.exception("%s loop crashed, restarting it", name)
+                if stop_robot:
+                    robot.stop()
+            await asyncio.sleep(1.0)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -286,13 +311,16 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
             hw.imu.start()
 
         tasks = [
-            asyncio.create_task(robot.watchdog_loop()),
-            asyncio.create_task(robot.control_loop()),
-            asyncio.create_task(state_loop()),
-            asyncio.create_task(recorder.loop()),
-            asyncio.create_task(marker_loop()),
-            asyncio.create_task(odometry_loop()),
-            asyncio.create_task(map_loop()),
+            asyncio.create_task(keep_running(name, loop_fn, stop_robot))
+            for name, loop_fn, stop_robot in (
+                ("watchdog", robot.watchdog_loop, True),
+                ("control", robot.control_loop, True),
+                ("odometry", odometry_loop, True),
+                ("state", state_loop, False),
+                ("recorder", recorder.loop, False),
+                ("marker", marker_loop, False),
+                ("map", map_loop, False),
+            )
         ]
         try:
             yield
@@ -343,8 +371,13 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
         log.info("client connected (%d)", len(hub.clients))
         try:
             while True:
+                # Outside the inner try: once the connection is closed this
+                # raises every time, it must end the loop.
+                text = await ws.receive_text()
+                if goals["owner"] is client:
+                    robot.heartbeat()
                 try:
-                    msg = json.loads(await ws.receive_text())
+                    msg = json.loads(text)
                     kind = msg.get("type")
                     if kind == "drive":
                         robot.drive(float(msg.get("speed", 0)), float(msg.get("turn", 0)))
@@ -353,15 +386,15 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                     elif kind == "turn" and hw.imu:
                         # Relative angle, degrees, counter-clockwise positive.
                         heading = hw.imu.state.heading
-                        start_goal(Turn(target=heading + float(msg["angle"])))
+                        start_goal(Turn(target=heading + float(msg["angle"])), client)
                     elif kind == "straight" and hw.imu:
                         # Metres, negative = backward; holds the current heading.
                         distance = max(-1.0, min(1.0, float(msg["distance"])))
-                        start_goal(Straight(distance, hw.imu.state.heading))
+                        start_goal(Straight(distance, hw.imu.state.heading), client)
                     elif kind == "scan" and hw.imu:
                         h0 = hw.imu.state.heading
                         stops = [h0 + a for a in cfg.scan_offsets_deg]
-                        start_goal(Scan(stops, final=h0))
+                        start_goal(Scan(stops, final=h0), client)
                     elif kind == "goto" and hw.imu:
                         goal = (float(msg["x"]), float(msg["y"]))
                         if not mapper.localized:
@@ -376,15 +409,17 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                         if isinstance(plan, str):
                             client.push({"type": "route", "path": [], "status": plan})
                             continue
-                        start_goal(Route(mapper, list(plan.waypoints), cfg))
+                        start_goal(Route(mapper, list(plan.waypoints), cfg), client)
                         hub.publish({"type": "route", "status": "driving",
                                      "length": round(plan.length, 2),
                                      "path": [[pose.x, pose.y]] + [list(w) for w in plan.waypoints]})
                     elif kind == "map_reset":
+                        robot.stop()  # a goal would go on with the old coordinates
                         mapper.reset()
                         save_map()
                         hub.publish(mapper.message(imu_heading()))
                     elif kind == "reset_heading" and hw.imu:
+                        robot.stop()  # a goal would go on with the old heading
                         mapper.heading_zeroed(hw.imu.state.heading)
                         hw.imu.reset_heading()
                     elif kind == "record_start":
@@ -393,8 +428,8 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                         client.push({"type": "record_saved", **recorder.stop()})
                 except (ValueError, TypeError, AttributeError, KeyError, RuntimeError):
                     log.warning("ignoring malformed message")
-        except WebSocketDisconnect:
-            pass
+        except (WebSocketDisconnect, RuntimeError):
+            pass  # RuntimeError: a failed send already closed the connection
         finally:
             hub.clients.discard(client)
             sender.cancel()

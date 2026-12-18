@@ -20,6 +20,7 @@ from pyrobot.mapping import Mapper, analyse_reading
 
 PLAN_CELL_M = 0.05
 HALF_WIDTH_M = 0.08  # wheels 12 cm apart + tyres
+SIDE_MARGIN_M = 0.01  # on each side, for the stop in front of obstacles
 MARGIN_M = 0.15  # preferred distance from obstacles
 NEAR_COST, UNKNOWN_COST = 6.0, 2.0
 
@@ -61,7 +62,12 @@ def plan_path(mapper: Mapper, start: tuple[float, float], goal: tuple[float, flo
         return "too close to an obstacle"
     # The robot may already stand within the grown zone (near a wall).
     rr, cc = np.ogrid[:n, :n]
-    forbidden &= (rr - s[0]) ** 2 + (cc - s[1]) ** 2 > (HALF_WIDTH_M / PLAN_CELL_M + 1) ** 2
+    # Only that margin is lifted: the obstacles themselves stay.
+    forbidden &= occupied | (
+        (rr - s[0]) ** 2 + (cc - s[1]) ** 2 > (HALF_WIDTH_M / PLAN_CELL_M + 1) ** 2)
+
+    def cuts_corner(a, b):  # diagonal step touching an obstacle
+        return a[0] != b[0] and a[1] != b[1] and (occupied[a[0], b[1]] or occupied[b[0], a[1]])
 
     cost = 1.0 + NEAR_COST * near + UNKNOWN_COST * unknown
     steps = [(-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
@@ -76,6 +82,8 @@ def plan_path(mapper: Mapper, start: tuple[float, float], goal: tuple[float, flo
         for dr, dc, w in steps:
             nb = (c[0] + dr, c[1] + dc)
             if not (0 <= nb[0] < n and 0 <= nb[1] < n) or forbidden[nb]:
+                continue
+            if cuts_corner(c, nb):
                 continue
             d = best[c] + w * cost[nb]
             if d < best.get(nb, math.inf):
@@ -94,10 +102,12 @@ def plan_path(mapper: Mapper, start: tuple[float, float], goal: tuple[float, flo
 
     def clear(a, b):  # straight line a -> b avoids forbidden and near cells
         steps_n = int(max(abs(b[0] - a[0]), abs(b[1] - a[1])) * 2) + 1
+        prev = a
         for t in np.linspace(0, 1, steps_n):
             c = (int(round(a[0] + t * (b[0] - a[0]))), int(round(a[1] + t * (b[1] - a[1]))))
-            if forbidden[c] or (near[c] and not near[a]):
+            if forbidden[c] or (near[c] and not near[a]) or cuts_corner(prev, c):
                 return False
+            prev = c
         return True
 
     # Keep only the corners: the farthest cell reachable in a straight line.
@@ -126,6 +136,7 @@ class Route:
     arrive_m: float = 0.05
     aim_deg: float = 8.0  # turn first if the heading is off by more
     stop_ahead_m: float = 0.20  # obstacle this close ahead: stop
+    tof_timeout_s: float = 0.5  # no ToF frame for this long: blind, stop
     timeout_s: float = 120.0
     kind: str = "route"
 
@@ -133,6 +144,8 @@ class Route:
     _sub: object = None
     _start_t: float | None = None
     _blocked: bool = False
+    _tof_seen: bool = False  # a frame arrived since the last update
+    _tof_t: float = 0.0
 
     @property
     def target(self) -> float:
@@ -142,18 +155,27 @@ class Route:
         return {"waypoints_left": len(self.waypoints)}
 
     def on_tof(self, frame: dict) -> None:
+        self._tof_seen = True
         if not isinstance(self._sub, Straight) or self._sub.distance <= 0:
             return
         reading = analyse_reading(frame["distance"], frame["valid"], self.cfg)
         for ray in reading.rays:
-            if ray.hit and abs(ray.bearing) < 15 and ray.range < self.stop_ahead_m:
+            a = math.radians(ray.bearing)
+            ahead, side = ray.range * math.cos(a), abs(ray.range * math.sin(a))
+            if ray.hit and ahead < self.stop_ahead_m and side < HALF_WIDTH_M + SIDE_MARGIN_M:
                 self._blocked = True
 
     def update(self, heading: float, rate: float, t: float):
         if self._start_t is None:
-            self._start_t = t
+            self._start_t = self._tof_t = t
+        if self._tof_seen:
+            self._tof_seen, self._tof_t = False, t
         if self._blocked:
             return self._finish(t, "blocked")
+        if t - self._tof_t > self.tof_timeout_s:
+            return self._finish(t, "no tof")
+        if not self.mapper.localized:
+            return self._finish(t, "position lost")
         if t - self._start_t > self.timeout_s:
             return self._finish(t, "timeout")
         if self._sub is None:
