@@ -20,8 +20,11 @@ def mix(speed: float, turn: float) -> tuple[float, float]:
 
 
 class Robot:
-    def __init__(self, motors, cfg: Config, clock: Callable[[], float] = time.monotonic):
+    def __init__(
+        self, motors, cfg: Config, clock: Callable[[], float] = time.monotonic, imu=None
+    ):
         self._motors = motors
+        self.imu = imu
         self._cfg = cfg
         self._clock = clock
         self._last_command = -float("inf")
@@ -53,12 +56,18 @@ class Robot:
             await asyncio.sleep(0.05)
 
     def state(self) -> dict:
-        return {
+        state = {
             "left": round(self.left, 3),
             "right": round(self.right, 3),
             "watchdog_stops": self.watchdog_stops,
         }
+        if self.imu is not None and self.imu.state.calibrated:
+            s = self.imu.state
+            state |= {"heading": round(s.heading, 2), "rate": round(s.rate, 2)}
+        return state
 
     def _set(self, left: float, right: float) -> None:
         self.left, self.right = left, right
         self._motors.set(left, right)
+        if self.imu is not None:
+            self.imu.set_motors_stopped(left == 0.0 and right == 0.0)

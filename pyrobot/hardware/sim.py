@@ -77,6 +77,57 @@ class SimTof:
             self._ticker.stop()
 
 
+class SimImu:
+    """Heading from the simulated wheel powers, with a dead zone and lag.
+
+    Same interface as hardware.imu.Imu (state, set_motors_stopped...).
+    """
+
+    MAX_RATE_DPS = 300.0  # spin rate at full opposite wheel power
+    DEAD_ZONE = 0.15  # wheel power below which the robot does not turn
+    TIME_CONSTANT_S = 0.08  # how fast the rate follows the command
+
+    def __init__(self, cfg: Config, motors: SimMotors):
+        from pyrobot.hardware.imu import ImuState
+
+        self._state_cls = ImuState
+        self._motors = motors
+        self._hz = cfg.imu_rate_hz
+        self._ticker: _Ticker | None = None
+        self._heading = 0.0
+        self._rate = 0.0
+        self._last = time.monotonic()
+        self.state = ImuState(calibrated=True)
+
+    def start(self) -> None:
+        self._last = time.monotonic()
+        self._ticker = _Ticker(self._hz, self._step, "sim-imu")
+        self._ticker.start()
+
+    def stop(self) -> None:
+        if self._ticker:
+            self._ticker.stop()
+
+    def set_motors_stopped(self, stopped: bool) -> None:
+        pass
+
+    def reset_heading(self) -> None:
+        self._heading = 0.0
+
+    def _step(self) -> None:
+        t = time.monotonic()
+        dt, self._last = t - self._last, t
+        diff = (self._motors.right - self._motors.left) / 2  # > 0 turns left
+        if abs(diff) < self.DEAD_ZONE:
+            target = 0.0
+        else:
+            target = math.copysign(abs(diff) - self.DEAD_ZONE, diff) / (1 - self.DEAD_ZONE)
+        target *= self.MAX_RATE_DPS
+        self._rate += (target - self._rate) * min(1.0, dt / self.TIME_CONSTANT_S)
+        self._heading += self._rate * dt
+        self.state = self._state_cls(t, self._heading, self._rate, 0.0, True)
+
+
 class SimCamera:
     """Generated frames; needs Pillow (`uv sync --extra sim`)."""
 

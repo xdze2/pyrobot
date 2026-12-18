@@ -220,6 +220,8 @@ function setBar(el, value) {
 function showState(s) {
   $("fps").textContent = s.camera_fps;
   $("stops").textContent = s.watchdog_stops;
+  // Shown clockwise positive like a compass; the robot uses CCW internally.
+  if (s.heading !== undefined) $("heading").textContent = `${(-s.heading).toFixed(1)}°`;
   setBar($("barL"), s.left);
   setBar($("barR"), s.right);
 }
@@ -277,6 +279,8 @@ for (const b of document.querySelectorAll("#pad button")) {
   b.addEventListener("pointerup", () => release(b.dataset.key));
   b.addEventListener("pointercancel", () => release(b.dataset.key));
 }
+
+$("zeroHeading").addEventListener("click", () => send({ type: "reset_heading" }));
 
 $("power").addEventListener("input", () => {
   $("powerOut").textContent = `${Math.round($("power").value * 100)}%`;

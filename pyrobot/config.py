@@ -33,6 +33,14 @@ class Config:
     # NoIR module (no infrared filter): its tuning fixes the magenta cast.
     camera_tuning: str | None = "imx219_noir.json"
 
+    # --- IMU (MPU6050, I2C 0x68), used for the heading.
+    imu_rate_hz: int = 200
+    imu_calibration_s: float = 1.0  # robot must be still at start-up
+
+    # --- Run recorder (logs for tuning and checking the control loops).
+    record_rate_hz: int = 50
+    record_dir: str = "~/pyrobot-logs"
+
     # --- Time-of-flight (VL53L5CX, 8x8 zones, I2C 0x29).
     tof_frequency_hz: int = 15
     # Part of the camera image covered by the ToF field of view

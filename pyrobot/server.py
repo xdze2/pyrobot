@@ -5,10 +5,14 @@ WebSocket /ws protocol
     binary frames: one JPEG camera image each
     {"type": "hello", "config": {...}}
     {"type": "tof", "t": s, "distance": [64 mm], "valid": [64 bool]}
-    {"type": "state", "left": p, "right": p, "camera_fps": f, ...}  (5 Hz)
+    {"type": "state", "left": p, "right": p, "heading": deg, "rate": deg/s,
+     "camera_fps": f, "recording": bool, ...}  (5 Hz; heading CCW positive)
   client -> server
     {"type": "drive", "speed": -1..1, "turn": -1..1}  repeat every ~100 ms
     {"type": "stop"}
+    {"type": "reset_heading"}
+    {"type": "record_start", "name": str}  /  {"type": "record_stop"}
+      -> {"type": "record_saved", "path": str, "rows": n}  (JSONL on the robot)
 """
 
 import argparse
@@ -24,6 +28,7 @@ from fastapi.staticfiles import StaticFiles
 
 from pyrobot.config import Config
 from pyrobot.hardware import Hardware, create_hardware
+from pyrobot.recorder import Recorder
 from pyrobot.robot import Robot
 
 log = logging.getLogger("pyrobot")
@@ -86,8 +91,9 @@ class Hub:
 
 
 def create_app(cfg: Config, hw: Hardware) -> FastAPI:
-    robot = Robot(hw.motors, cfg)
+    robot = Robot(hw.motors, cfg, imu=hw.imu)
     hub = Hub()
+    recorder = Recorder(cfg, robot)
 
     async def state_loop():
         while True:
@@ -97,6 +103,7 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                     **robot.state(),
                     "camera_fps": hub.camera_fps,
                     "clients": len(hub.clients),
+                    "recording": recorder.recording,
                 }
             )
             await asyncio.sleep(0.2)
@@ -122,16 +129,27 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
             except Exception:
                 log.exception("camera failed to start")
         if hw.tof:
-            hw.tof.start(from_thread(lambda frame: hub.publish({"type": "tof", **frame})))
 
-        tasks = [asyncio.create_task(robot.watchdog_loop()), asyncio.create_task(state_loop())]
+            def on_tof(frame):
+                recorder.latest_tof = frame
+                hub.publish({"type": "tof", **frame})
+
+            hw.tof.start(from_thread(on_tof))
+        if hw.imu:
+            hw.imu.start()
+
+        tasks = [
+            asyncio.create_task(robot.watchdog_loop()),
+            asyncio.create_task(state_loop()),
+            asyncio.create_task(recorder.loop()),
+        ]
         try:
             yield
         finally:
             for task in tasks:
                 task.cancel()
             robot.stop()
-            for device in (hw.camera, hw.tof):
+            for device in (hw.camera, hw.tof, hw.imu):
                 if device:
                     try:
                         device.stop()
@@ -173,6 +191,12 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                         robot.drive(float(msg.get("speed", 0)), float(msg.get("turn", 0)))
                     elif kind == "stop":
                         robot.stop()
+                    elif kind == "reset_heading" and hw.imu:
+                        hw.imu.reset_heading()
+                    elif kind == "record_start":
+                        recorder.start(str(msg.get("name", "run")))
+                    elif kind == "record_stop" and recorder.recording:
+                        client.push({"type": "record_saved", **recorder.stop()})
                 except (ValueError, TypeError, AttributeError):
                     log.warning("ignoring malformed message")
         except WebSocketDisconnect:
