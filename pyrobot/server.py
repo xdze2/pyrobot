@@ -12,6 +12,8 @@ WebSocket /ws protocol
     {"type": "stop"}
     {"type": "turn", "angle": deg}  turn in place, CCW positive; cancelled
       by any drive/stop -> {"type": "goal_done", "status": "done"|"timeout"|...}
+    {"type": "straight", "distance": m}  drive straight (max 1 m), negative =
+      backward; distance estimated from the speed model (no encoders)
     {"type": "reset_heading"}
     {"type": "record_start", "name": str}  /  {"type": "record_stop"}
       -> {"type": "record_saved", "path": str, "rows": n}  (JSONL on the robot)
@@ -29,7 +31,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 
 from pyrobot.config import Config
-from pyrobot.control import Turn
+from pyrobot.control import Straight, Turn
 from pyrobot.hardware import Hardware, create_hardware
 from pyrobot.recorder import Recorder
 from pyrobot.robot import Robot
@@ -200,6 +202,10 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                         # Relative angle, degrees, counter-clockwise positive.
                         heading = hw.imu.state.heading
                         robot.start_goal(Turn(target=heading + float(msg["angle"])))
+                    elif kind == "straight" and hw.imu:
+                        # Metres, negative = backward; holds the current heading.
+                        distance = max(-1.0, min(1.0, float(msg["distance"])))
+                        robot.start_goal(Straight(distance, hw.imu.state.heading))
                     elif kind == "reset_heading" and hw.imu:
                         hw.imu.reset_heading()
                     elif kind == "record_start":

@@ -158,3 +158,91 @@ def test_lifted_robot_stops_and_refuses_to_drive():
     assert (motors.left, motors.right) == (0, 0)
     with pytest.raises(RuntimeError):
         robot.start_goal(Turn(target=0))
+
+
+class DriveModel:
+    """Two wheels as measured: dead zone 0.20, 0.24 m/s per unit of power
+    above it, wheels 12 cm apart (measured), right wheel `weak` slower (forward, the
+    robot curves right like the real one), ~0.05 s lag."""
+
+    TRACK_M = 0.12
+
+    def __init__(self, heading=0.0, weak=0.3):
+        self.heading, self.rate = heading, 0.0
+        self.x = self.y = 0.0  # metres, x along the starting heading
+        self.v = [0.0, 0.0]
+        self.weak = weak
+
+    @staticmethod
+    def wheel(p: float) -> float:
+        excess = abs(p) - 0.20
+        return math.copysign(excess * 0.24, p) if excess > 0 else 0.0
+
+    def step(self, left: float, right: float, dt: float) -> None:
+        target = [self.wheel(left), self.wheel(right) * (1 - self.weak)]
+        k = min(1.0, dt / 0.05)
+        self.v = [v + (tv - v) * k for v, tv in zip(self.v, target)]
+        self.rate = math.degrees((self.v[1] - self.v[0]) / self.TRACK_M)
+        self.heading += self.rate * dt
+        speed = (self.v[0] + self.v[1]) / 2
+        a = math.radians(self.heading)
+        self.x += speed * math.cos(a) * dt
+        self.y += speed * math.sin(a) * dt
+
+
+def run_straight(distance: float, weak=0.3, heading=20.0):
+    from pyrobot.control import Straight
+
+    model = DriveModel(heading, weak)
+    goal = Straight(distance, heading)
+    dt, t, worst = 0.02, 0.0, 0.0
+    start_heading = math.radians(heading)
+    while t < 30:
+        out = goal.update(model.heading, model.rate, t)
+        if out is None:
+            # Position in the starting frame: along / sideways.
+            along = model.x * math.cos(start_heading) + model.y * math.sin(start_heading)
+            side = -model.x * math.sin(start_heading) + model.y * math.cos(start_heading)
+            return goal.result, along, side, worst
+        for _ in range(4):
+            model.step(*out, dt / 4)
+        worst = max(worst, abs(wrap180(model.heading - heading)))
+        t += dt
+    raise AssertionError("goal never finished")
+
+
+@pytest.mark.parametrize("distance", [0.05, 0.2, 0.5, -0.1, -0.3])
+@pytest.mark.parametrize("weak", [0.0, 0.3, -0.3])
+def test_straight_holds_heading_and_distance(distance, weak):
+    result, along, side, worst = run_straight(distance, weak)
+    assert result["status"] == "done"
+    assert worst < 4.0  # heading never strays far
+    assert abs(result["heading_error"]) < 1.5
+    assert abs(side) < 0.01 + 0.03 * abs(distance)  # no big sideways drift
+    # The wheels' mean speed drops with a weak wheel; the estimate assumes
+    # the calibrated speed, so expect ~weak/2 short.
+    assert along == pytest.approx(distance, rel=0.05 + abs(weak) / 2, abs=0.005)
+
+
+def test_straight_without_hold_would_curve():
+    model = DriveModel(0.0, weak=0.3)
+    for _ in range(200):  # 2 s open loop at the cruising power
+        model.step(0.45, 0.45, 0.01)
+    assert model.heading < -8  # the reason for the heading hold
+
+
+def test_straight_cancelled_by_drive():
+    from pyrobot.control import Straight
+    from pyrobot.hardware.sim import SimImu
+
+    cfg = Config()
+    motors = SimMotors()
+    imu = SimImu(cfg, motors)
+    robot = Robot(motors, cfg, imu=imu)
+    done = []
+    robot.on_goal_done = done.append
+    robot.start_goal(Straight(0.3, 0.0))
+    robot.control_step()
+    assert motors.left > 0 and motors.right > 0
+    robot.drive(0, 0)
+    assert done[-1]["kind"] == "straight" and done[-1]["status"] == "manual"
