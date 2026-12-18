@@ -32,6 +32,12 @@ class Config:
     camera_fps: int = 20
     # NoIR module (no infrared filter): its tuning fixes the magenta cast.
     camera_tuning: str | None = "imx219_noir.json"
+    # Intrinsics for the 800x600 stream (scripts/camera/calibrate_charuco.py).
+    camera_calibration: str = "config/camera_calibration.json"
+
+    # --- ArUco markers for movement calibration (scripts/camera/make_boards.py),
+    # DICT_4X4_50 ids 8 and 19. Printed at ~97 %: black square measured 97 mm.
+    marker_size_m: float = 0.097
 
     # --- IMU (MPU6050, I2C 0x68), used for the heading.
     imu_rate_hz: int = 200
