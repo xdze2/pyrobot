@@ -38,9 +38,11 @@ shown as an obstacle. Re-measure them if the sensor mounting changes.
 ```
 pyrobot/
   config.py          pins and constants
-  robot.py           drive mixing + safety stop (watchdog)
+  robot.py           drive mixing, goals, safety stop (watchdog)
+  control.py         closed-loop goals (turn in place)
+  recorder.py        50 Hz run logs (JSONL in ~/pyrobot-logs on the robot)
   server.py          FastAPI app: page, WebSocket /ws (protocol in docstring)
-  hardware/          motors (lgpio), camera (picamera2), tof, sim
+  hardware/          motors (lgpio), camera (picamera2), tof, imu, sim
   web/               the control page (plain JS, no build step)
 deploy/pyrobot.service
 scripts/deploy.sh    rsync to the robot + restart the service
