@@ -18,7 +18,7 @@ pi = ["lgpio", "picamera2", "vl53l5cx-ctypes"]
 sim = ["pillow"]
 
 [dependency-groups]
-dev = ["pytest", "httpx", "pillow"]
+dev = ["pytest", "httpx", "pillow", "opencv-python-headless"]
 
 [build-system]
 requires = ["setuptools>=68"]

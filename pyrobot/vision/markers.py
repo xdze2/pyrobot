@@ -1,0 +1,68 @@
+"""ArUco marker poses from camera frames, using the camera calibration.
+
+Used as an independent reference to check the robot's motion: the marker's
+yaw seen by the camera changes by exactly the robot's rotation (wherever
+the camera sits on the robot), and the camera's distance to the marker
+plane gives the distance driven.
+"""
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from pyrobot.config import Config
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@dataclass
+class MarkerPose:
+    distance: float  # m, camera to marker centre
+    plane_distance: float  # m, camera to the marker plane (along its normal)
+    bearing: float  # deg, direction of the marker centre, + = right
+    yaw: float  # deg, marker orientation seen by the camera
+    side_px: float  # marker size in the image (detection quality)
+
+
+class MarkerDetector:
+    def __init__(self, cfg: Config | None = None):
+        cfg = cfg or Config()
+        cal = json.loads((ROOT / cfg.camera_calibration).read_text())
+        self.K = np.array(cal["camera_matrix"])
+        self.dist = np.array(cal["distortion"])
+        h = cfg.marker_size_m / 2
+        self._corners_3d = np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]], np.float32)
+        self._detector = cv2.aruco.ArucoDetector(
+            cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        )
+
+    def detect(self, image) -> dict[int, MarkerPose]:
+        """`image`: grayscale array, or JPEG bytes from the camera stream."""
+        if isinstance(image, (bytes, bytearray)):
+            image = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_GRAYSCALE)
+        corners, ids, _ = self._detector.detectMarkers(image)
+        poses = {}
+        if ids is None:
+            return poses
+        for c, marker_id in zip(corners, ids.ravel()):
+            pts = c.reshape(4, 2)
+            ok, rvec, tvec = cv2.solvePnP(
+                self._corners_3d, pts, self.K, self.dist, flags=cv2.SOLVEPNP_IPPE_SQUARE
+            )
+            if not ok:
+                continue
+            R, _ = cv2.Rodrigues(rvec)
+            normal = R[:, 2]  # marker normal in the camera frame
+            camera_in_marker = (-R.T @ tvec).ravel()
+            centre = cv2.undistortPoints(pts.mean(axis=0).reshape(1, 1, 2), self.K, self.dist)
+            poses[int(marker_id)] = MarkerPose(
+                distance=float(np.linalg.norm(tvec)),
+                plane_distance=float(abs(camera_in_marker[2])),
+                bearing=float(np.degrees(np.arctan(centre.ravel()[0]))),
+                yaw=float(np.degrees(np.arctan2(normal[0], -normal[2]))),
+                side_px=float(np.mean([np.linalg.norm(pts[k] - pts[(k + 1) % 4]) for k in range(4)])),
+            )
+        return poses
