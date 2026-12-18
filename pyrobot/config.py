@@ -52,17 +52,21 @@ class Config:
 
     # --- Time-of-flight (VL53L5CX, 8x8 zones, I2C 0x29).
     tof_frequency_hz: int = 15
-    # Part of the camera image covered by the ToF field of view
-    # (tan(45°/2) / tan(62.2°/2), tan(45°/2) / tan(48.8°/2)).
-    tof_fov_in_camera: tuple[float, float] = (0.69, 0.91)
+    # Part of the camera image covered by the ToF field of view: measured
+    # 44.2 deg field (bottle sweep, scratch test) in the calibrated camera
+    # (64.8 x 50.9 deg): tan(22.1°) / tan(32.4°), tan(22.1°) / tan(25.45°).
+    tof_fov_in_camera: tuple[float, float] = (0.640, 0.854)
     # The sensor sits ~11 cm above the ground, so its lowest rows see the
     # floor. Floor distance per row (0 = sees no floor), measured on a flat
     # floor; a reading at >= 85% of it is floor, not an obstacle.
     # Re-measured after raising the rear skid (robot ~level, IMU tilt 3 deg):
-    # only row 7 reaches the floor, and on the shiny laminate it is often
-    # invalid (the beam glances off).
-    tof_floor_mm: tuple[int, ...] = (0, 0, 0, 0, 0, 0, 0, 270)
-    tof_hfov_deg: float = 45.0  # horizontal field of view, 8 columns
+    # rows 6-7 reach the floor; on the shiny laminate they are often invalid
+    # or see past it (the beam glances off).
+    tof_floor_mm: tuple[int, ...] = (0, 0, 0, 0, 0, 0, 380, 270)
+    # Measured by turning past a bottle: field of view 44.2 deg (datasheet
+    # 45), centre 0.6 deg right of the camera's (CCW positive: -0.6).
+    tof_hfov_deg: float = 44.2
+    tof_yaw_deg: float = -0.6
 
     # --- Map (occupancy grid from ToF scans, see mapping.py).
     map_cell_m: float = 0.025
@@ -74,6 +78,7 @@ class Config:
     # ToF position ahead of the wheel axis (the spin centre). From photos:
     # the sensor bracket is almost above the axle. To measure.
     tof_offset_m: float = 0.02
+    camera_offset_m: float = 0.02  # same bracket, just below the ToF
     # Scan: stops relative to the start heading (degrees, CCW positive).
     # On the cable: half a turn. On battery: 0, 30, ..., 330.
     scan_offsets_deg: tuple[float, ...] = (-90, -60, -30, 0, 30, 60, 90)

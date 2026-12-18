@@ -9,7 +9,11 @@ WebSocket /ws protocol
      "pose": {x, y, heading}, "camera_fps": f, "recording": bool, ...}
      (5 Hz; heading CCW positive; pose = position on the map, metres)
     {"type": "map", "cell_m": m, "size": n, "data": base64 n*n bytes (0 free,
-     128 unknown, 255 occupied; row 0 = lowest y), "pose": {...}, ...}
+     128 unknown, 255 occupied; row 0 = lowest y), "pose": {...},
+     "landmarks": [{id, x, y, n}], ...}
+    {"type": "markers", "markers": [{id, corners: 4 x [x, y] px, distance,
+     bearing}]}  ArUco markers in the latest frame (~4 Hz, needs OpenCV)
+    {"type": "landmarks", "landmarks": [...]}  when a marker is placed/moved
   client -> server
     {"type": "drive", "speed": -1..1, "turn": -1..1}  repeat every ~100 ms
     {"type": "stop"}
@@ -85,9 +89,12 @@ class Hub:
     def __init__(self):
         self.clients: set[Client] = set()
         self._frame_times: list[float] = []
+        self.last_frame: bytes | None = None
+        self.last_frame_t = 0.0
 
     def publish_frame(self, jpeg: bytes) -> None:
         now = time.monotonic()
+        self.last_frame, self.last_frame_t = jpeg, now
         self._frame_times = [t for t in self._frame_times if now - t < 2.0] + [now]
         for client in self.clients:
             client.push_frame(jpeg)
@@ -128,6 +135,45 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
         hub.publish({"type": "goal_done", **result})
 
     robot.on_goal_done = on_goal_done
+
+    async def marker_loop():
+        """Markers in the camera image, for the page; while the robot stands
+        still (sharp image, known pose) they are also placed on the map."""
+        try:
+            from pyrobot.vision.markers import MarkerDetector
+
+            detector = MarkerDetector(cfg)
+        except Exception as e:  # no OpenCV on this machine
+            log.warning("no marker detection: %s", e)
+            return
+        loop = asyncio.get_running_loop()
+        done_t = 0.0
+        while True:
+            await asyncio.sleep(0.25)
+            frame, frame_t = hub.last_frame, hub.last_frame_t
+            if frame is None or frame_t == done_t:
+                continue
+            done_t = frame_t
+            poses = await loop.run_in_executor(None, detector.detect, frame)
+            hub.publish({"type": "markers", "markers": [
+                {"id": i, "corners": p.corners, "distance": round(p.distance, 3),
+                 "bearing": round(p.bearing, 2)} for i, p in poses.items()
+            ]})
+            still = (
+                poses
+                and hw.imu is not None
+                and hw.imu.state.calibrated
+                and not robot.handled
+                and robot.stopped_since is not None
+                and frame_t - robot.stopped_since > 0.5  # taken after the stop
+                and abs(hw.imu.state.rate) < 3.0
+                and not isinstance(goals["active"], Straight)
+            )
+            if still:
+                for i, p in poses.items():
+                    if p.distance < 3.0:
+                        mapper.see_marker(i, p.forward, p.right, hw.imu.state.heading)
+                hub.publish(mapper.landmarks_message())
 
     async def state_loop():
         while True:
@@ -180,6 +226,7 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
             asyncio.create_task(robot.control_loop()),
             asyncio.create_task(state_loop()),
             asyncio.create_task(recorder.loop()),
+            asyncio.create_task(marker_loop()),
         ]
         try:
             yield

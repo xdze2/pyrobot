@@ -101,6 +101,7 @@ main {
   flex-direction: column;
   gap: 12px;
   overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .pad {
@@ -133,7 +134,7 @@ main {
 }
 .goal { min-height: 1.2em; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .row { display: flex; align-items: center; gap: 10px; font-size: 14px; }
-.row input[type=range] { flex: 1; }
+.row input[type=range] { flex: 1; min-width: 0; }
 .row output { width: 3em; text-align: right; font-variant-numeric: tabular-nums; }
 .row select {
   margin-left: auto; font: inherit; padding: 2px 6px;
@@ -184,4 +185,5 @@ kbd {
 .maplegend i.free { background: var(--map-free); }
 .maplegend i.occ { background: var(--map-occ); margin-left: 8px; }
 .maplegend i.unk { background: var(--bg); margin-left: 8px; }
+.maplegend i.mark { background: #1f9d5c; border-color: #1f9d5c; margin-left: 8px; }
 .maplegend span { margin-left: auto; }

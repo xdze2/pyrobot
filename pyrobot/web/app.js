@@ -6,6 +6,8 @@ const overlay = $("overlay");
 const ctx = overlay.getContext("2d");
 
 let ws = null;
+let markers = [], markersT = 0;  // ArUco markers in the latest frame
+let landmarks = [];              // markers placed on the map
 let config = { tof_fov_in_camera: [0.69, 0.91] };
 
 // ---------------------------------------------------------------- connection
@@ -28,6 +30,8 @@ function connect() {
     else if (msg.type === "state") showState(msg);
     else if (msg.type === "goal_done") showGoalDone(msg);
     else if (msg.type === "map") updateMap(msg);
+    else if (msg.type === "markers") { markers = msg.markers; markersT = performance.now(); drawOverlay(); }
+    else if (msg.type === "landmarks") { landmarks = msg.landmarks; drawMap(); }
   };
 }
 
@@ -130,7 +134,7 @@ const heatPixels = heatCtx.createImageData(8, 8);
 function drawOverlay() {
   const dpr = window.devicePixelRatio || 1;
   const w = overlay.clientWidth, h = overlay.clientHeight;
-  if (overlay.width !== Math.round(w * dpr)) {
+  if (overlay.width !== Math.round(w * dpr) || overlay.height !== Math.round(h * dpr)) {
     overlay.width = Math.round(w * dpr);
     overlay.height = Math.round(h * dpr);
   }
@@ -138,9 +142,10 @@ function drawOverlay() {
   ctx.clearRect(0, 0, w, h);
   const mode = $("tofMode").value;
   $("legend").hidden = mode !== "heat";
+  const r = imageRect();
+  drawMarkers(r);
   if (!haveTof || mode === "off") return;
 
-  const r = imageRect();
   const [fx, fy] = config.tof_fov_in_camera;
   const gw = r.w * fx, gh = r.h * fy;
   const gx = r.x + (r.w - gw) / 2, gy = r.y + (r.h - gh) / 2;
@@ -206,6 +211,32 @@ function drawOverlay() {
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     ctx.fillText(label, bx + 6, y);
+  }
+}
+function drawMarkers(r) {
+  if (performance.now() - markersT > 1000) return;  // stale
+  const [w0, h0] = config.camera_size || [800, 600];
+  const sx = r.w / w0, sy = r.h / h0;
+  ctx.lineWidth = 3;
+  ctx.font = "600 13px system-ui, sans-serif";
+  for (const m of markers) {
+    const pts = m.corners.map(([x, y]) => [r.x + x * sx, r.y + y * sy]);
+    ctx.strokeStyle = "#35d07f";
+    ctx.beginPath();
+    pts.forEach(([x, y], k) => (k ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+    ctx.closePath();
+    ctx.stroke();
+    const label = `#${m.id} · ${Math.round(m.distance * 100)} cm`;
+    const [lx, ly] = [Math.min(...pts.map((p) => p[0])), Math.min(...pts.map((p) => p[1]))];
+    const tw = ctx.measureText(label).width;
+    ctx.fillStyle = "rgba(20,120,70,0.9)";
+    ctx.beginPath();
+    ctx.roundRect(lx, ly - 24, tw + 12, 20, 6);
+    ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, lx + 6, ly - 14);
   }
 }
 window.addEventListener("resize", drawOverlay);
@@ -333,6 +364,7 @@ function cssColor(name) {
 function updateMap(msg) {
   mapMsg = msg;
   pose = msg.pose;
+  landmarks = msg.landmarks || [];
   const n = msg.size;
   const bytes = Uint8Array.from(atob(msg.data), (c) => c.charCodeAt(0));
   mapImg.width = mapImg.height = n;
@@ -363,7 +395,7 @@ function drawMap() {
   if (!mapMsg) return;
   const dpr = window.devicePixelRatio || 1;
   const w = mapCanvas.clientWidth, h = mapCanvas.clientHeight;
-  if (mapCanvas.width !== Math.round(w * dpr)) {
+  if (mapCanvas.width !== Math.round(w * dpr) || mapCanvas.height !== Math.round(h * dpr)) {
     mapCanvas.width = Math.round(w * dpr);
     mapCanvas.height = Math.round(h * dpr);
   }
@@ -371,10 +403,15 @@ function drawMap() {
   const toPx = (x, y) => [n / 2 - y / cell, n / 2 - x / cell];  // offscreen px
   const [ru, rv] = toPx(pose.x, pose.y);
 
-  // Fit the known area and the robot, at least 2 m across.
+  // Fit the known area, the landmarks and the robot, at least 2 m across.
   let b = mapBounds || { minU: ru, maxU: ru, minV: rv, maxV: rv };
   let minU = Math.min(b.minU, ru) - 8, maxU = Math.max(b.maxU, ru) + 8;
   let minV = Math.min(b.minV, rv) - 8, maxV = Math.max(b.maxV, rv) + 8;
+  for (const m of landmarks) {
+    const [u, v] = toPx(m.x, m.y);
+    minU = Math.min(minU, u - 8); maxU = Math.max(maxU, u + 8);
+    minV = Math.min(minV, v - 8); maxV = Math.max(maxV, v + 8);
+  }
   const minSpan = 2 / cell;
   const scale = Math.min(w / Math.max(maxU - minU, minSpan), h / Math.max(maxV - minV, minSpan));
   const cu = (minU + maxU) / 2, cv = (minV + maxV) / 2;
@@ -399,28 +436,100 @@ function drawMap() {
   mapCtx.imageSmoothingEnabled = false;
   mapCtx.drawImage(mapImg, sx(0), sy(0), n * scale, n * scale);
 
-  // Robot: ToF field of view, then the body (~16 cm) with its heading.
-  const [px, py] = [sx(ru), sy(rv)];
-  const a = (pose.heading * Math.PI) / 180;  // CCW from up
-  const dir = (ang, len) => [px - Math.sin(ang) * len, py - Math.cos(ang) * len];
-  const fov = (22.5 * Math.PI) / 180, reach = 0.6 / cell * scale;
-  mapCtx.fillStyle = "rgba(47,111,223,0.12)";
-  mapCtx.beginPath();
-  mapCtx.moveTo(px, py);
-  mapCtx.lineTo(...dir(a - fov, reach));
-  mapCtx.lineTo(...dir(a + fov, reach));
-  mapCtx.closePath();
-  mapCtx.fill();
-  const r = (0.08 / cell) * scale;
-  mapCtx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--accent");
-  mapCtx.beginPath();
-  mapCtx.moveTo(...dir(a, r * 1.4));
-  mapCtx.lineTo(...dir(a + 2.5, r));
-  mapCtx.lineTo(...dir(a - 2.5, r));
-  mapCtx.closePath();
-  mapCtx.fill();
+  drawRobot(sx(ru), sy(rv), scale / cell);
+
+  // Landmarks: green squares with their id.
+  mapCtx.font = "600 12px system-ui, sans-serif";
+  mapCtx.textAlign = "left";
+  mapCtx.textBaseline = "middle";
+  for (const m of landmarks) {
+    const [u, v] = toPx(m.x, m.y);
+    const x = sx(u), y = sy(v);
+    mapCtx.fillStyle = "#1f9d5c";
+    mapCtx.fillRect(x - 6, y - 6, 12, 12);
+    mapCtx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--text");
+    mapCtx.fillText(`#${m.id}`, x + 9, y);
+  }
 
   $("mapScale").textContent = "grid 50 cm";
+}
+// Robot seen from above, to scale (from photos): spin centre on the wheel
+// axle, wheels 12 cm apart, chassis mostly behind the axle, red ToF board
+// at the front. Units: metres; forward = up before rotation.
+function drawRobot(x, y, pxPerM) {
+  const k = Math.max(pxPerM, 110);  // keep it readable when zoomed out
+  const c = mapCtx;
+  const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
+  c.save();
+  c.translate(x, y);
+  c.rotate((-pose.heading * Math.PI) / 180);  // heading is CCW, canvas CW
+  const m = (v) => v * k;
+
+  // Field of view of the ToF (44 deg), 60 cm long, from the sensor.
+  const fov = (22.1 * Math.PI) / 180, reach = m(0.6), sy0 = -m(0.03);
+  const grad = c.createLinearGradient(0, sy0, 0, sy0 - reach);
+  grad.addColorStop(0, "rgba(47,111,223,0.28)");
+  grad.addColorStop(1, "rgba(47,111,223,0)");
+  c.fillStyle = grad;
+  c.beginPath();
+  c.moveTo(0, sy0);
+  c.lineTo(-Math.tan(fov) * reach, sy0 - reach);
+  c.lineTo(Math.tan(fov) * reach, sy0 - reach);
+  c.closePath();
+  c.fill();
+
+  // What the back sweeps when spinning in place (~13 cm).
+  c.setLineDash([3, 4]);
+  c.strokeStyle = "rgba(128,128,128,0.45)";
+  c.lineWidth = 1;
+  c.beginPath();
+  c.arc(0, 0, m(0.13), 0, 2 * Math.PI);
+  c.stroke();
+  c.setLineDash([]);
+
+  // Wheels (orange tyres, ~6.5 cm diameter, 2.5 cm wide), axle at y = 0.
+  c.fillStyle = "#f0a24a";
+  c.strokeStyle = "rgba(0,0,0,0.35)";
+  for (const side of [-1, 1]) {
+    c.beginPath();
+    c.roundRect(side * m(0.06) - m(0.0125), -m(0.0325), m(0.025), m(0.065), m(0.006));
+    c.fill();
+    c.stroke();
+  }
+
+  // Chassis: 4.5 cm ahead of the axle, 12.5 cm behind, rounded rear.
+  c.fillStyle = "#26292e";
+  c.strokeStyle = accent;
+  c.lineWidth = 2;
+  c.beginPath();
+  c.roundRect(-m(0.047), -m(0.045), m(0.094), m(0.17), [m(0.02), m(0.02), m(0.045), m(0.045)]);
+  c.fill();
+  c.stroke();
+
+  // Heading chevron.
+  c.strokeStyle = "rgba(255,255,255,0.85)";
+  c.lineWidth = Math.max(1.5, m(0.006));
+  c.lineCap = "round";
+  c.beginPath();
+  c.moveTo(-m(0.02), m(0.035));
+  c.lineTo(0, m(0.015));
+  c.lineTo(m(0.02), m(0.035));
+  c.stroke();
+
+  // Red ToF board and the camera on the front bracket.
+  c.fillStyle = "#e0402f";
+  c.fillRect(-m(0.0125), -m(0.04), m(0.025), m(0.012));
+  c.fillStyle = "#111";
+  c.beginPath();
+  c.arc(0, -m(0.025), Math.max(1.5, m(0.004)), 0, 2 * Math.PI);
+  c.fill();
+
+  // Spin centre.
+  c.fillStyle = accent;
+  c.beginPath();
+  c.arc(0, 0, Math.max(2, m(0.006)), 0, 2 * Math.PI);
+  c.fill();
+  c.restore();
 }
 window.addEventListener("resize", drawMap);
 

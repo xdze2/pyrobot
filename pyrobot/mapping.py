@@ -62,7 +62,7 @@ def reading_rays(distance, valid, cfg: Config) -> list[Ray]:
             elif d > 0.03 and (best is None or d < best):
                 best = d
         # Column 0 is on the left of the image: positive (CCW) bearing.
-        bearing = (3.5 - col) * col_width
+        bearing = (3.5 - col) * col_width + cfg.tof_yaw_deg
         if best is not None:
             rays.append(Ray(bearing, best))
         elif far:  # an obstacle farther away: free up to the range limit
@@ -217,6 +217,7 @@ class Mapper:
         self.heading_offset = 0.0
         self.scans = 0
         self.last_match: dict | None = None
+        self.landmarks: dict[int, "Landmark"] = {}
 
     def pose(self, imu_heading: float) -> Pose:
         return Pose(self.x, self.y, imu_heading + self.heading_offset)
@@ -260,6 +261,25 @@ class Mapper:
         self.last_match = stats
         return stats
 
+    def see_marker(self, marker_id: int, forward: float, right: float, imu_heading: float) -> "Landmark":
+        """A marker seen from the current pose (camera frame, metres): place
+        it on the map, averaging sightings (nearer ones count more)."""
+        pose = self.pose(imu_heading)
+        a = math.radians(pose.heading)
+        ahead, left = forward + self.cfg.camera_offset_m, -right
+        x = pose.x + ahead * math.cos(a) - left * math.sin(a)
+        y = pose.y + ahead * math.sin(a) + left * math.cos(a)
+        w = 1 / max(0.3, math.hypot(forward, right)) ** 2
+        mark = self.landmarks.setdefault(marker_id, Landmark(marker_id))
+        total = mark.weight + w
+        mark.x += (x - mark.x) * w / total
+        mark.y += (y - mark.y) * w / total
+        mark.weight, mark.sightings = total, mark.sightings + 1
+        return mark
+
+    def landmarks_message(self) -> dict:
+        return {"type": "landmarks", "landmarks": [m.as_dict() for m in self.landmarks.values()]}
+
     def message(self, imu_heading: float) -> dict:
         return {
             "type": "map",
@@ -269,4 +289,19 @@ class Mapper:
             "pose": self.pose(imu_heading).as_dict(),
             "scans": self.scans,
             "match": self.last_match,
+            "landmarks": [m.as_dict() for m in self.landmarks.values()],
         }
+
+
+@dataclass
+class Landmark:
+    """An ArUco marker placed on the map from camera sightings."""
+
+    id: int
+    x: float = 0.0
+    y: float = 0.0
+    weight: float = 0.0  # sum of the sightings' weights
+    sightings: int = 0
+
+    def as_dict(self) -> dict:
+        return {"id": self.id, "x": round(self.x, 3), "y": round(self.y, 3), "n": self.sightings}

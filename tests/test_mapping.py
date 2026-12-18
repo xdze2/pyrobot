@@ -37,7 +37,7 @@ def fake_reading(pose: Pose, cfg: Config) -> tuple[list[int], list[bool]]:
     sy = pose.y + cfg.tof_offset_m * math.sin(a0)
     distance, valid = [0] * 64, [False] * 64
     for col in range(8):
-        a = math.radians(pose.heading + (3.5 - col) * cfg.tof_hfov_deg / 8)
+        a = math.radians(pose.heading + (3.5 - col) * cfg.tof_hfov_deg / 8 + cfg.tof_yaw_deg)
         d = min(ray_to_box(sx, sy, a, ROOM, True), ray_to_box(sx, sy, a, BOX, False))
         for row in cfg.map_rows:
             if d < 4.0:
@@ -73,7 +73,7 @@ def test_reading_rays_skip_floor_and_far():
     rays = reading_rays(distance, valid, cfg)
     assert len(rays) == 2
     assert rays[0].range == pytest.approx(0.6) and rays[0].hit
-    assert rays[0].bearing == pytest.approx(3.5 * 45 / 8)  # leftmost column
+    assert rays[0].bearing == pytest.approx(3.5 * cfg.tof_hfov_deg / 8 + cfg.tof_yaw_deg)  # left
     assert rays[1].range == cfg.map_max_range_m and not rays[1].hit
 
 
@@ -205,3 +205,33 @@ def test_weak_match_keeps_dead_reckoning():
         ROOM, BOX = saved
     assert not stats["matched"] and "weak" in stats["reason"]
     assert (mapper.x, mapper.y) == (pytest.approx(0.3), pytest.approx(0.0))
+
+
+def test_marker_placed_on_the_map():
+    cfg = Config()
+    mapper = Mapper(cfg)
+    mapper.x, mapper.y = 0.5, 0.2
+    # Facing +y (heading 90): a marker 1 m ahead, 0.1 m to the right
+    # (camera frame) is at x = 0.5 + 0.1, y = 0.2 + 1 + camera offset.
+    m = mapper.see_marker(5, forward=1.0, right=0.1, imu_heading=90.0)
+    assert (m.x, m.y) == (pytest.approx(0.6), pytest.approx(1.2 + cfg.camera_offset_m))
+    # A second, farther sighting moves it less than halfway.
+    m = mapper.see_marker(5, forward=2.0, right=0.1, imu_heading=90.0)
+    assert 1.22 < m.y < 1.72
+    assert m.sightings == 2
+    assert mapper.message(90.0)["landmarks"][0]["id"] == 5
+    mapper.reset()
+    assert mapper.landmarks == {}
+
+
+def test_robot_records_when_it_stopped():
+    from pyrobot.hardware.sim import SimMotors
+    from pyrobot.robot import Robot
+
+    now = [10.0]
+    robot = Robot(SimMotors(), cfg := Config(), clock=lambda: now[0])
+    robot.drive(0.5, 0)
+    assert robot.stopped_since is None
+    now[0] = 11.0
+    robot.stop()
+    assert robot.stopped_since == 11.0

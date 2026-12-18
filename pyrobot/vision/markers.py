@@ -7,7 +7,7 @@ plane gives the distance driven.
 """
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -25,6 +25,9 @@ class MarkerPose:
     bearing: float  # deg, direction of the marker centre, + = right
     yaw: float  # deg, marker orientation seen by the camera
     side_px: float  # marker size in the image (detection quality)
+    right: float = 0.0  # m, marker centre in the camera frame: to the right
+    forward: float = 0.0  # m, ... and ahead
+    corners: list = field(default_factory=list)  # 4 image points [x, y], px
 
 
 class MarkerDetector:
@@ -64,5 +67,8 @@ class MarkerDetector:
                 bearing=float(np.degrees(np.arctan(centre.ravel()[0]))),
                 yaw=float(np.degrees(np.arctan2(normal[0], -normal[2]))),
                 side_px=float(np.mean([np.linalg.norm(pts[k] - pts[(k + 1) % 4]) for k in range(4)])),
+                right=float(tvec.ravel()[0]),
+                forward=float(tvec.ravel()[2]),
+                corners=[[round(float(x), 1), round(float(y), 1)] for x, y in pts],
             )
         return poses

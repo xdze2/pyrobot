@@ -57,7 +57,9 @@ async def run(url: str, steps: list) -> list[dict]:
             markers = {}
             for i in set().union(*seen):
                 ps = [asdict(p[i]) for p in seen if i in p]
-                markers[i] = {k: sum(p[k] for p in ps) / len(ps) for k in ps[0]}
+                markers[i] = {
+                    k: sum(p[k] for p in ps) / len(ps) for k in ps[0] if isinstance(ps[0][k], float)
+                }
             entry = {"step": step, "heading": st["state"].get("heading"), "markers": markers}
             log.append(entry)
             txt = "  ".join(

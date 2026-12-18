@@ -31,6 +31,7 @@ class Robot:
         self.left = 0.0
         self.right = 0.0
         self.watchdog_stops = 0
+        self.stopped_since: float | None = clock()  # wheels at rest since
         self.goal = None  # e.g. control.Turn, updated by control_loop()
         self.on_goal_done: Callable[[dict], None] | None = None
 
@@ -133,6 +134,11 @@ class Robot:
         return state
 
     def _set(self, left: float, right: float) -> None:
+        if left == 0.0 and right == 0.0:
+            if self.stopped_since is None:
+                self.stopped_since = self._clock()
+        else:
+            self.stopped_since = None
         self.left, self.right = left, right
         self._motors.set(left, right)
         if self.imu is not None:
