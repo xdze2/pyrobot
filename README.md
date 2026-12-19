@@ -58,12 +58,16 @@ start-up; an unreadable file is set aside as `map.npz.bad`. Known issue:
 some tall walls also show as covered when only the sensor's top rows get
 an echo.
 
-## Graph SLAM (display only)
+## Graph SLAM
 
 The purple graph on the map: the robot's stops and the markers, placed by
 weighted least squares (`pyrobot/slam.py`), with their 95 % ellipses. Each
-pause of about 1 s adds a stop. It does not correct the robot's position, and
-starts over when the robot is lifted, the map reset or the heading zeroed.
+pause of about 1 s adds a stop. It gives the robot its position: the latest
+stop, plus dead reckoning since. A scan matched to the map is one more
+measurement. When the measurements disagree (cost/dof above 3), it is not used.
+
+It starts over when the robot is lifted or restarted: one saved marker finds
+the robot roughly, then all of them enter the new graph as priors.
 
 Checked with a tape on two recorded drives: marker distances of 95 and
 177 cm came out within 1.5 cm. Every distance scales with the size of the
@@ -85,7 +89,7 @@ pyrobot/
   mapping.py         occupancy grid, scan matching, landmarks
   slam.py            graph SLAM: solvers and simulator
   slam_log.py        a drive -> stops, moves and sightings
-  slam_live.py       the graph solved while driving, for the page
+  slam_live.py       the graph solved while driving: the robot's position
   recorder.py        50 Hz run logs (JSONL in ~/pyrobot-logs on the robot)
   server.py          FastAPI app: page, WebSocket /ws (protocol in docstring)
   hardware/          motors (lgpio), camera (picamera2), tof, imu, sim

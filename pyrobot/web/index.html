@@ -45,14 +45,14 @@
           <span><i class="free"></i>free</span> <span><i class="occ"></i>obstacle</span>
           <span><i class="unk"></i>unknown</span> <span><i class="cover"></i>covered (robot fits under)</span>
         </div>
-        <div title="past stops and markers, solved together; pause 1 s to add a stop. Shown only: it does not move the robot on the map">
+        <div title="past stops and markers, solved together; they give the robot its position. Pause 1 s to add a stop">
           <label><input id="graphOn" type="checkbox" checked> <b>Graph SLAM</b> camera + gyro</label>
           <span><i class="graph stop"></i>stop</span> <span><i class="graph"></i>marker</span>
           <span><i class="graph ell"></i>95 % sure it is inside</span> <span id="graphInfo" class="info"></span>
         </div>
-        <div title="markers frozen after 5 sightings: they still give the robot its position on the map">
-          <label><input id="oldOn" type="checkbox"> <b>Old markers</b> still used to locate the robot</label>
-          <span><i class="mark"></i>fixed</span> <span><i class="mark placing"></i>being placed</span>
+        <div title="saved with the map, with the way they face: one of them is enough to find the robot after a lift or a restart">
+          <label><input id="oldOn" type="checkbox"> <b>Saved markers</b> to find the robot after a lift</label>
+          <span><i class="mark"></i>saved</span> <span><i class="mark placing"></i>being placed</span>
         </div>
         <span id="mapScale"></span>
       </div>

@@ -16,8 +16,8 @@ from pathlib import Path
 from statistics import median
 
 from pyrobot.config import Config
-from pyrobot.mapping import Mapper
-from pyrobot.slam import Log, Sighting, rotation
+from pyrobot.mapping import Mapper, Pose
+from pyrobot.slam import Fix, Known, Log, Sighting, rotation
 
 MIN_STOP_S = 0.6  # shorter pauses are part of the move
 SETTLE_S = 0.3  # after the wheels stop: still rolling, blurred image
@@ -41,6 +41,7 @@ class Stop:
     heading_sum: float = 0.0  # deg, once settled
     heading_n: int = 0
     seen: dict[int, list[tuple[float, float]]] = field(default_factory=dict)  # id -> (ahead, left)
+    fix: tuple[float, float, float] | None = None  # x, y, map heading - gyro heading (deg)
 
     @property
     def heading(self) -> float:
@@ -57,6 +58,12 @@ class LogBuilder:
         self._current: Stop | None = None  # maybe too short to count, so far
         self._mapper = Mapper(self.cfg)  # for its dead reckoning only
         self._previous: tuple | None = None
+        self._fix: tuple[float, float, float] | None = None  # for the stop about to begin
+
+    @property
+    def odometer(self) -> tuple[float, float]:
+        """Dead reckoning, in the same frame as the stops."""
+        return self._mapper.x, self._mapper.y
 
     def row(self, t: float, left: float, right: float, heading: float) -> None:
         """The wheel powers and the gyro heading (deg) at time t."""
@@ -65,10 +72,13 @@ class LogBuilder:
             self._mapper.odometry(left0, right0, heading0, t - t0)
         self._previous = (t, left, right, heading)
         if left or right:
-            self._current = None
+            self._current = self._fix = None
             return
         if self._current is None:
-            self._current = Stop(t, t, self._mapper.x, self._mapper.y)
+            self._current = Stop(t, t, *self.odometer)
+        if self._fix is not None:
+            self._current.fix, self._fix = self._fix, None
+            self.version += 1
         stop = self._current
         stop.last = t
         if t >= stop.first + SETTLE_S:
@@ -78,6 +88,10 @@ class LogBuilder:
         if is_new and t - stop.first >= MIN_STOP_S and stop.heading_n:
             self.stops.append(stop)
             self.version += 1
+
+    def fix(self, x: float, y: float, heading_offset: float) -> None:
+        """A scan just told where the robot is; it has not moved since."""
+        self._fix = (x, y, heading_offset)
 
     def frame(self, t: float, seen: list[dict]) -> None:
         """Markers in the image taken at time t. It is known a bit later, so
@@ -94,8 +108,10 @@ class LogBuilder:
                 sightings.append((m["forward"] + self.cfg.camera_offset_m, -m["right"]))
                 self.version += 1
 
-    def log(self) -> Log:
-        """The measurements so far; the first stop's heading is 0."""
+    def log(self, start: Pose | None = None, known: dict[int, Known] | None = None) -> Log:
+        """The measurements so far. `start`: the first stop on the map; by
+        default the origin, at heading 0."""
+        start = start or Pose()
         if not self.stops:
             raise ValueError(f"no stop of at least {MIN_STOP_S} s in the recording")
         moves = []
@@ -107,8 +123,13 @@ class LogBuilder:
             for i, stop in enumerate(self.stops)
             for k, seen in sorted(stop.seen.items())
         ]
-        start = self.stops[0].heading  # the map's x axis
-        return Log([s.heading - start for s in self.stops], moves, sightings)
+        turn = math.radians(start.heading) - self.stops[0].heading  # gyro -> map
+        fixes = [
+            Fix(i, s.fix[0], s.fix[1], s.heading + math.radians(s.fix[2]))
+            for i, s in enumerate(self.stops) if s.fix
+        ]
+        return Log([s.heading + turn for s in self.stops], moves, sightings,
+                   (start.x, start.y), known or {}, fixes)
 
 
 def log_from_rows(rows: list[dict], cfg: Config | None = None) -> Log:

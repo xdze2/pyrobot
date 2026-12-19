@@ -16,7 +16,7 @@ WebSocket /ws protocol
     {"type": "landmarks", "landmarks": [...]}  when a marker is placed/moved
     {"type": "graph", "stops": [{x, y, ellipse}], "markers": [{id, x, y,
      ellipse}], "sightings": [[stop, id]], "reduced_cost", "dof", "status"}
-     graph SLAM (slam_live.py), on the map, for display only; ellipse = 95 %:
+     graph SLAM (slam_live.py), it corrects the pose; ellipse = 95 %:
      [half length m, half width m, direction deg]
   client -> server
     {"type": "drive", "speed": -1..1, "turn": -1..1}  repeat every ~100 ms
@@ -161,6 +161,8 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
         if isinstance(goal, Scan) and goal.readings:
             t0 = time.monotonic()
             result = result | {"match": mapper.add_scan(goal.readings)}
+            if result["match"]["matched"]:
+                graph.fix(mapper.x, mapper.y, mapper.heading_offset)
             log.info("scan added in %.0f ms: %s", (time.monotonic() - t0) * 1000, result["match"])
             hub.publish(mapper.message(imu_heading()))
             save_map()
@@ -177,6 +179,9 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
         while True:
             await asyncio.sleep(0.5)
             if await graph.update(lambda fn, *args: loop.run_in_executor(None, fn, *args)):
+                position = graph.position()
+                if position is not None and mapper.localized:
+                    mapper.from_graph(*position, graph.markers())
                 hub.publish(graph.message)
 
     async def odometry_loop():
@@ -184,7 +189,6 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
         period = 1 / cfg.control_rate_hz
         last = time.monotonic()
         was_handled = False
-        was_localized = mapper.localized
         while True:
             await asyncio.sleep(period)
             now = time.monotonic()
@@ -197,11 +201,10 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
             if robot.imu_ready and not handled:
                 heading = hw.imu.state.heading
                 mapper.odometry(robot.left, robot.right, heading, min(dt, 0.1))
-                if mapper.localized and not was_localized:
-                    clear_graph()  # it started from a wrong place on the map
-                was_localized = mapper.localized
-                graph.row(now, robot.left, robot.right, heading, mapper.pose(heading))
-            elif graph.active:
+                if mapper.localized:
+                    known = {k: m for k, m in mapper.landmarks.items() if m.anchored}
+                    graph.row(now, robot.left, robot.right, heading, mapper.pose(heading), known)
+            if graph.active and (handled or not robot.imu_ready or not mapper.localized):
                 clear_graph()  # the path is cut
 
     live = {"stop": None, "t": 0.0}
@@ -276,10 +279,13 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                 for i, p in poses.items():
                     if p.distance < 2.5 and p.side_px > 25:
                         events.append(mapper.see_marker(
-                            i, p.forward, p.right, hw.imu.state.heading, p.facing))
+                            i, p.forward, p.right, hw.imu.state.heading, p.facing,
+                            correct=not graph.trusted))
                 for e in events:
                     if e["action"] in ("located", "lost", "moved, forgotten"):
                         log.info("marker %s: %s", e["id"], e)
+                    if e["action"] == "moved, forgotten":
+                        clear_graph()  # it holds the old place
                 hub.publish(mapper.landmarks_message(events))
 
     async def state_loop():

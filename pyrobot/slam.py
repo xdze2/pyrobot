@@ -29,6 +29,25 @@ class Sighting:
 
 
 @dataclass
+class Known:
+    """A marker already on the map (from an earlier graph): a prior."""
+
+    x: float
+    y: float
+    sigma: float  # m
+
+
+@dataclass
+class Fix:
+    """A stop placed on the map by other means (a scan matched to it)."""
+
+    stop: int
+    x: float
+    y: float
+    heading: float  # rad
+
+
+@dataclass
 class Log:
     """What the robot measured."""
 
@@ -37,13 +56,19 @@ class Log:
     # than the stops). A straight drive is [distance, 0].
     moves: list[tuple[float, float]]
     sightings: list[Sighting] = field(default_factory=list)
+    start: tuple[float, float] = (0.0, 0.0)  # where the first stop is, if known
+    known: dict[int, Known] = field(default_factory=dict)
+    fixes: list[Fix] = field(default_factory=list)
 
 
 @dataclass
 class Noise:
     """Standard deviations: first guesses, to be measured on the robot."""
 
-    start: float = 0.001  # m and rad: we choose the origin
+    start: float = 0.001  # m: we choose the origin...
+    start_turn: float = 0.001  # rad: ... and the direction
+    fix: float = 0.05  # m, a scan matched to the map
+    fix_turn: float = math.radians(3.0)
     move_floor: float = 0.01  # m
     move_ratio: float = 0.06  # per metre driven
     turn: float = math.radians(1.0)  # gyro error between two stops
@@ -80,13 +105,14 @@ def rotation(a: float) -> np.ndarray:
 
 
 def marker_ids(log: Log) -> list[int]:
-    return sorted({s.marker for s in log.sightings})
+    return sorted({s.marker for s in log.sightings} | set(log.known))
 
 
 def dead_reckoning(log: Log) -> np.ndarray:
     """Poses (stops, 3) from the moves alone."""
     poses = np.zeros((len(log.headings), 3))
     poses[:, 2] = log.headings
+    poses[0, :2] = log.start
     for i, move in enumerate(log.moves):
         poses[i + 1, :2] = poses[i, :2] + rotation(log.headings[i]) @ move
     return poses
@@ -98,7 +124,8 @@ def dead_reckoning(log: Log) -> np.ndarray:
 def build_linear(log: Log, noise: Noise) -> tuple[np.ndarray, np.ndarray]:
     """A and b, for w = [x0, y0, x1, y1, ..., then mx, my of each marker]."""
     n, ids = len(log.headings), marker_ids(log)
-    A = np.zeros((2 * (1 + len(log.moves) + len(log.sightings)), 2 * (n + len(ids))))
+    pairs = 1 + len(log.moves) + len(log.sightings) + len(log.known) + len(log.fixes)
+    A = np.zeros((2 * pairs, 2 * (n + len(ids))))
     b = np.zeros(len(A))
     I = np.eye(2)
 
@@ -106,8 +133,9 @@ def build_linear(log: Log, noise: Noise) -> tuple[np.ndarray, np.ndarray]:
         """Columns (or rows) of the x, y pair number `point`."""
         return slice(2 * point, 2 * point + 2)
 
-    # Start: p_0 = 0
+    # Start: p_0 = start
     A[at(0), at(0)] = I / noise.start
+    b[at(0)] = np.array(log.start) / noise.start
     row = 1
 
     # Moves: p_(i+1) - p_i = R(heading_i) [ahead, left]
@@ -124,6 +152,14 @@ def build_linear(log: Log, noise: Noise) -> tuple[np.ndarray, np.ndarray]:
         A[at(row), at(n + ids.index(s.marker))] = I / sigma
         A[at(row), at(s.stop)] = -I / sigma
         b[at(row)] = rotation(log.headings[s.stop]) @ [s.ahead, s.left] / sigma
+        row += 1
+
+    # Known places: one point each, like the start
+    places = [(n + ids.index(k), m.x, m.y, m.sigma) for k, m in log.known.items()]
+    places += [(f.stop, f.x, f.y, noise.fix) for f in log.fixes]
+    for point, x, y, sigma in places:
+        A[at(row), at(point)] = I / sigma
+        b[at(row)] = np.array([x, y]) / sigma
         row += 1
     return A, b
 
@@ -152,7 +188,7 @@ def residuals(w: np.ndarray, log: Log, noise: Noise) -> tuple[np.ndarray, np.nda
     """r(w) and its Jacobian J, for w = [x0, y0, h0, x1, ..., then mx, my of
     each marker]. Written in the robot's frame: predicted - measured."""
     n, ids = len(log.headings), marker_ids(log)
-    r = np.zeros(3 + 3 * len(log.moves) + 2 * len(log.sightings))
+    r = np.zeros(3 + 3 * len(log.moves) + 2 * len(log.sightings) + 2 * len(log.known) + 3 * len(log.fixes))
     J = np.zeros((len(r), len(w)))
 
     def relative(row: int, i: int, target: int, measured, sigma: float) -> None:
@@ -166,9 +202,14 @@ def residuals(w: np.ndarray, log: Log, noise: Noise) -> tuple[np.ndarray, np.nda
         J[row : row + 2, p : p + 2] = -to_robot / sigma
         J[row : row + 2, p + 2] = np.array([[-s, c], [-c, -s]]) @ delta / sigma
 
+    def place(row: int, first: int, value, sigma) -> None:
+        """One row per value: w[first], w[first + 1]... are known."""
+        rows, columns = slice(row, row + len(value)), slice(first, first + len(value))
+        r[rows] = (w[columns] - value) / sigma
+        J[rows, columns] = np.diag(1 / np.array(sigma))
+
     # Start: the first pose, at the gyro's first heading
-    r[:3] = (w[:3] - [0, 0, log.headings[0]]) / noise.start
-    J[:3, :3] = np.eye(3) / noise.start
+    place(0, 0, [*log.start, log.headings[0]], [noise.start, noise.start, noise.start_turn])
     row = 3
 
     for i, move in enumerate(log.moves):
@@ -182,12 +223,22 @@ def residuals(w: np.ndarray, log: Log, noise: Noise) -> tuple[np.ndarray, np.nda
     for s in log.sightings:
         relative(row, s.stop, 3 * n + 2 * ids.index(s.marker), [s.ahead, s.left], noise.sight(s))
         row += 2
+
+    for k, m in log.known.items():
+        place(row, 3 * n + 2 * ids.index(k), [m.x, m.y], [m.sigma, m.sigma])
+        row += 2
+
+    for f in log.fixes:
+        place(row, 3 * f.stop, [f.x, f.y, f.heading], [noise.fix, noise.fix, noise.fix_turn])
+        row += 3
     return r, J
 
 
 def first_guess(log: Log) -> np.ndarray:
-    """Dead reckoning, each marker placed from its first sighting."""
-    poses, markers = dead_reckoning(log), {}
+    """Dead reckoning, each marker where it is known to be, or placed from
+    its first sighting."""
+    poses = dead_reckoning(log)
+    markers = {k: [m.x, m.y] for k, m in log.known.items()}
     for s in log.sightings:
         if s.marker not in markers:
             x, y, h = poses[s.stop]

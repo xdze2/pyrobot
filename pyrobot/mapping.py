@@ -453,12 +453,14 @@ class Mapper:
         return Pose(x, y, heading)
 
     def see_marker(
-        self, marker_id: int, forward: float, right: float, imu_heading: float, facing: float = 180.0
+        self, marker_id: int, forward: float, right: float, imu_heading: float, facing: float = 180.0,
+        correct: bool = True,
     ) -> dict:
         """A marker seen while the robot stands still (camera frame,
         metres). New markers are placed (averaging sightings, nearer ones
         count more); once anchored, a sighting corrects the robot's pose.
-        Returns what was done."""
+        Returns what was done. `correct` False: the graph gives the position,
+        markers only find the robot when it is lost."""
         pose = self.pose(imu_heading)
         dist = math.hypot(forward, right)
         mark = self.landmarks.get(marker_id)
@@ -493,6 +495,8 @@ class Mapper:
             return {"id": marker_id, "action": "outlier"}
         mark.outliers = 0
         self.unconfirmed_m = 0.0
+        if not correct:
+            return {"id": marker_id, "action": "seen"}
         # Pull part-way: near markers more; the heading gently (the gyro
         # is better over short times, the marker's angle is noisy).
         k = 0.25 * min(1.0, (0.8 / max(dist, 0.8)) ** 2)
@@ -500,6 +504,14 @@ class Mapper:
         self.y += k * dy
         self.heading_offset += 0.3 * k * dh
         return {"id": marker_id, "action": "corrected", "shift_m": [round(k * dx, 3), round(k * dy, 3)]}
+
+    def from_graph(self, x: float, y: float, heading_offset: float, markers: dict) -> None:
+        """Position and markers (id -> x, y, sigma) from the graph (slam_live.py)."""
+        self.x, self.y, self.heading_offset = x, y, heading_offset
+        for k, m in markers.items():
+            if k in self.landmarks:  # placed by see_marker, which way it faces included
+                mark = self.landmarks[k]
+                mark.x, mark.y, mark.sigma = m.x, m.y, m.sigma
 
     def landmarks_message(self, events: list | None = None) -> dict:
         return {"type": "landmarks", "landmarks": [m.as_dict() for m in self.landmarks.values()],
@@ -515,7 +527,8 @@ class Mapper:
             "scans": self.scans,
             "landmarks": [
                 {"id": m.id, "x": m.x, "y": m.y, "facing": m.facing, "weight": m.weight,
-                 "sightings": m.sightings, "fx": m._fx, "fy": m._fy}
+                 "sightings": m.sightings, "fx": m._fx, "fy": m._fy,
+                 "sigma": m.sigma}
                 for m in self.landmarks.values()
             ],
             "saved": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -549,6 +562,7 @@ class Mapper:
         for m in meta["landmarks"]:
             mark = Landmark(m["id"], m["x"], m["y"], m["facing"], m["weight"], m["sightings"])
             mark._fx, mark._fy = m["fx"], m["fy"]
+            mark.sigma = m.get("sigma", mark.sigma)
             self.landmarks[mark.id] = mark
         p = meta["pose"]
         self.x, self.y = p["x"], p["y"]
@@ -581,6 +595,7 @@ class Landmark:
     facing: float = 0.0  # deg, map frame: which way its front points
     weight: float = 0.0  # sum of the sightings' weights
     sightings: int = 0
+    sigma: float = 0.10  # m, how sure x, y are; the graph's, once it has one
     outliers: int = 0  # consecutive sightings that disagreed
     _fx: float = 0.0  # weighted sum of the facing direction (unit vectors)
     _fy: float = 0.0

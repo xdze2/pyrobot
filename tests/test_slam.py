@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from pyrobot.slam import (
-    Log, Noise, Sighting, build_linear, dead_reckoning, first_guess, residuals,
+    Fix, Known, Log, Noise, Sighting, build_linear, dead_reckoning, first_guess, residuals,
     simulate, solve_linear, solve_nonlinear, without_loop_closure,
 )
 
@@ -42,6 +42,8 @@ def test_without_the_start_row_the_origin_is_free():
 def test_jacobian_matches_finite_differences():
     _, log = simulate(np.random.default_rng(1))
     noise = Noise()
+    log.known = {24: Known(2.5, 0.4, 0.05), 99: Known(1, 1, 0.1)}
+    log.fixes = [Fix(5, 2.0, 0.1, 0.7)]
     w = first_guess(log)
     _, J = residuals(w, log, noise)
     eps = 1e-6
@@ -97,3 +99,15 @@ def test_uncertainty_is_honest():
             inside.append(e @ np.linalg.solve(s.marker_cov[k], e) < 5.991)  # chi2, 2 dof
     assert 0.90 < np.mean(inside) < 0.99
     assert np.mean(reduced) == pytest.approx(1, abs=0.1)
+
+
+def test_known_markers_place_the_start():
+    """The whole drive, elsewhere on the map: both solvers find where."""
+    truth, log = simulate(np.random.default_rng(3))
+    shift = np.array([0.8, -0.5])
+    log.known = {k: Known(*(m + shift), 0.01) for k, m in truth.markers.items()}
+    log.start = (0.7, -0.3)
+    noise = Noise(start=0.3, start_turn=0.2)
+    for s in (solve_linear(log, noise), solve_nonlinear(log, noise)):
+        assert np.linalg.norm(s.poses[0, :2] - shift) < 0.08
+        assert s.dof > 0
