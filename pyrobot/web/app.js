@@ -439,7 +439,8 @@ function drawMap() {
   let minU = Math.min(b.minU, ru) - 8, maxU = Math.max(b.maxU, ru) + 8;
   let minV = Math.min(b.minV, rv) - 8, maxV = Math.max(b.maxV, rv) + 8;
   const shown = graph && $("graphOn").checked ? graph : { stops: [], markers: [], sightings: [] };
-  for (const m of [...landmarks, ...shown.stops, ...shown.markers]) {
+  const oldMarkers = $("oldOn").checked ? landmarks : [];
+  for (const m of [...oldMarkers, ...shown.stops, ...shown.markers]) {
     const [u, v] = toPx(m.x, m.y);
     minU = Math.min(minU, u - 8); maxU = Math.max(maxU, u + 8);
     minV = Math.min(minV, v - 8); maxV = Math.max(maxV, v + 8);
@@ -467,7 +468,7 @@ function drawMap() {
   mapCtx.stroke();
 
   mapCtx.imageSmoothingEnabled = false;
-  mapCtx.drawImage(mapImg, sx(0), sy(0), n * scale, n * scale);
+  if ($("tofOn").checked) mapCtx.drawImage(mapImg, sx(0), sy(0), n * scale, n * scale);
 
   // Planned route: dashed line and a flag at the goal.
   if (route.length > 1) {
@@ -497,12 +498,12 @@ function drawMap() {
   drawGraph(shown, (p) => { const [u, v] = toPx(p.x, p.y); return [sx(u), sy(v)]; }, scale / cell);
   drawRobot(sx(ru), sy(rv), scale / cell);
 
-  // Landmarks: green squares with their id (hollow while being placed),
-  // a tick for the way they face.
+  // Old method's landmarks: green squares with their id (hollow while being
+  // placed), a tick for the way they face.
   mapCtx.font = "600 12px system-ui, sans-serif";
   mapCtx.textAlign = "left";
   mapCtx.textBaseline = "middle";
-  for (const m of landmarks) {
+  for (const m of oldMarkers) {
     const [u, v] = toPx(m.x, m.y);
     const x = sx(u), y = sy(v);
     const f = ((m.facing || 0) * Math.PI) / 180;  // CCW from map +x (up)
@@ -568,7 +569,7 @@ function showGraph(msg) {
   $("graphInfo").textContent = msg.stops.length || msg.status ? parts.join(" · ") : "";
   drawMap();
 }
-$("graphOn").addEventListener("change", drawMap);
+for (const id of ["tofOn", "graphOn", "oldOn"]) $(id).addEventListener("change", drawMap);
 
 // Robot seen from above, to scale (from photos): spin centre on the wheel
 // axle, wheels 12 cm apart, chassis mostly behind the axle, red ToF board
