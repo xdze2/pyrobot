@@ -14,6 +14,10 @@ WebSocket /ws protocol
     {"type": "markers", "markers": [{id, corners: 4 x [x, y] px, distance,
      bearing}]}  ArUco markers in the latest frame (~4 Hz, needs OpenCV)
     {"type": "landmarks", "landmarks": [...]}  when a marker is placed/moved
+    {"type": "graph", "stops": [{x, y, ellipse}], "markers": [{id, x, y,
+     ellipse}], "sightings": [[stop, id]], "reduced_cost", "dof", "status"}
+     graph SLAM (slam_live.py), on the map, for display only; ellipse = 95 %:
+     [half length m, half width m, direction deg]
   client -> server
     {"type": "drive", "speed": -1..1, "turn": -1..1}  repeat every ~100 ms
     {"type": "stop"}
@@ -50,6 +54,7 @@ from pyrobot.hardware import Hardware, create_hardware
 from pyrobot.mapping import Mapper
 from pyrobot.navigation import Route, plan_path
 from pyrobot.recorder import Recorder
+from pyrobot.slam_live import LiveGraph
 from pyrobot.robot import Robot
 
 log = logging.getLogger("pyrobot")
@@ -119,6 +124,7 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
     hub = Hub()
     recorder = Recorder(cfg, robot)
     mapper = Mapper(cfg)
+    graph = LiveGraph(cfg)
     map_file = Path(cfg.map_file).expanduser()
     if map_file.exists():
         if mapper.load(map_file, 0.0):  # the IMU heading starts at 0
@@ -162,11 +168,23 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
 
     robot.on_goal_done = on_goal_done
 
+    def clear_graph() -> None:
+        graph.clear()
+        hub.publish(graph.message)
+
+    async def graph_loop():
+        loop = asyncio.get_running_loop()
+        while True:
+            await asyncio.sleep(0.5)
+            if await graph.update(lambda fn, *args: loop.run_in_executor(None, fn, *args)):
+                hub.publish(graph.message)
+
     async def odometry_loop():
         """Dead reckoning from the wheel powers, whatever drives them."""
         period = 1 / cfg.control_rate_hz
         last = time.monotonic()
         was_handled = False
+        was_localized = mapper.localized
         while True:
             await asyncio.sleep(period)
             now = time.monotonic()
@@ -177,7 +195,14 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                 log.info("robot lifted: position on the map unknown")
             was_handled = handled
             if robot.imu_ready and not handled:
-                mapper.odometry(robot.left, robot.right, hw.imu.state.heading, min(dt, 0.1))
+                heading = hw.imu.state.heading
+                mapper.odometry(robot.left, robot.right, heading, min(dt, 0.1))
+                if mapper.localized and not was_localized:
+                    clear_graph()  # it started from a wrong place on the map
+                was_localized = mapper.localized
+                graph.row(now, robot.left, robot.right, heading, mapper.pose(heading))
+            elif graph.active:
+                clear_graph()  # the path is cut
 
     live = {"stop": None, "t": 0.0}
 
@@ -227,6 +252,12 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                 continue
             done_t = frame_t
             poses = await loop.run_in_executor(None, detector.detect, frame)
+            recorder.latest_markers = {"t": round(frame_t, 4), "seen": [
+                {"id": i, "forward": round(p.forward, 4), "right": round(p.right, 4),
+                 "facing": round(p.facing, 2), "side_px": round(p.side_px, 1),
+                 "corners": p.corners} for i, p in poses.items()
+            ]}
+            graph.frame(frame_t, recorder.latest_markers["seen"])
             hub.publish({"type": "markers", "markers": [
                 {"id": i, "corners": p.corners, "distance": round(p.distance, 3),
                  "bearing": round(p.bearing, 2)} for i, p in poses.items()
@@ -320,6 +351,7 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                 ("recorder", recorder.loop, False),
                 ("marker", marker_loop, False),
                 ("map", map_loop, False),
+                ("graph", graph_loop, False),
             )
         ]
         try:
@@ -366,6 +398,7 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
         )
         client = Client(ws)
         client.push(mapper.message(imu_heading()))
+        client.push(graph.message)
         hub.clients.add(client)
         sender = asyncio.create_task(client.send_loop())
         log.info("client connected (%d)", len(hub.clients))
@@ -416,12 +449,14 @@ def create_app(cfg: Config, hw: Hardware) -> FastAPI:
                     elif kind == "map_reset":
                         robot.stop()  # a goal would go on with the old coordinates
                         mapper.reset()
+                        clear_graph()
                         save_map()
                         hub.publish(mapper.message(imu_heading()))
                     elif kind == "reset_heading" and hw.imu:
                         robot.stop()  # a goal would go on with the old heading
                         mapper.heading_zeroed(hw.imu.state.heading)
                         hw.imu.reset_heading()
+                        clear_graph()
                     elif kind == "record_start":
                         recorder.start(str(msg.get("name", "run")))
                     elif kind == "record_stop" and recorder.recording:

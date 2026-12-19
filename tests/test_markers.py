@@ -32,7 +32,7 @@ def test_marker_distance_and_yaw(distance, yaw):
     cfg = Config()
     detector = MarkerDetector(cfg)
     detector.dist = np.zeros(5)  # the rendering has no lens distortion
-    poses = detector.detect(render(detector, 19, distance, yaw, cfg.marker_size_m))
+    poses = detector.detect(render(detector, 19, distance, yaw, dict(cfg.marker_sizes_m)[19]))
     assert set(poses) == {19}
     p = poses[19]
     assert p.distance == pytest.approx(distance, rel=0.02)
@@ -49,3 +49,13 @@ def test_yaw_sign_follows_the_turn():
     yaws = [detector.detect(render(detector, 8, 0.4, y, cfg.marker_size_m))[8].yaw for y in (-20, 0, 20)]
     assert yaws[0] < yaws[1] < yaws[2] or yaws[0] > yaws[1] > yaws[2]
     assert abs((yaws[2] - yaws[0]) - np.sign(yaws[2] - yaws[0]) * 40) < 2
+
+
+def test_markers_of_another_size():
+    """The same image, but a marker known to be smaller: so it is nearer."""
+    cfg = Config(marker_size_m=0.10, marker_sizes_m=((19, 0.05),))
+    detector = MarkerDetector(cfg)
+    detector.dist = np.zeros(5)
+    for marker_id, distance in ((24, 0.4), (19, 0.2)):
+        pose = detector.detect(render(detector, marker_id, 0.4, 0, 0.10))[marker_id]
+        assert pose.distance == pytest.approx(distance, rel=0.02)

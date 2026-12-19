@@ -8,7 +8,7 @@
 </head>
 <body>
   <header>
-    <h1>bird</h1>
+    <h1>robot</h1>
     <span id="conn" class="pill off">offline</span>
     <span id="lifted" class="pill off" hidden>lifted — wheels off</span>
     <span id="lost" class="pill warn" hidden
@@ -40,7 +40,9 @@
       </div>
       <canvas id="map"></canvas>
       <div class="maplegend"><i class="free"></i>free <i class="occ"></i>obstacle
-        <i class="unk"></i>unknown <i class="cover"></i>covered (robot fits under) <i class="mark"></i>marker <span id="mapScale"></span></div>
+        <i class="unk"></i>unknown <i class="cover"></i>covered (robot fits under) <i class="mark"></i>marker
+        <label title="graph SLAM: the stops, the markers and their 95 % ellipses (pause 1 s to add a stop)"><input id="graphOn" type="checkbox" checked> <i class="graph"></i>graph</label>
+        <b id="graphInfo"></b> <span id="mapScale"></span></div>
     </section>
 
     <aside class="panel">

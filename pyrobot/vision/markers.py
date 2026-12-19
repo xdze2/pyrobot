@@ -39,11 +39,14 @@ class MarkerDetector:
         cal = json.loads((ROOT / cfg.camera_calibration).read_text())
         self.K = np.array(cal["camera_matrix"])
         self.dist = np.array(cal["distortion"])
-        h = cfg.marker_size_m / 2
-        self._corners_3d = np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]], np.float32)
+        self._size, self._sizes = cfg.marker_size_m, dict(cfg.marker_sizes_m)
         self._detector = cv2.aruco.ArucoDetector(
             cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
         )
+
+    def _corners_3d(self, marker_id: int) -> np.ndarray:
+        h = self._sizes.get(marker_id, self._size) / 2
+        return np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]], np.float32)
 
     def detect(self, image) -> dict[int, MarkerPose]:
         """`image`: grayscale array, or JPEG bytes from the camera stream."""
@@ -56,7 +59,7 @@ class MarkerDetector:
         for c, marker_id in zip(corners, ids.ravel()):
             pts = c.reshape(4, 2)
             ok, rvec, tvec = cv2.solvePnP(
-                self._corners_3d, pts, self.K, self.dist, flags=cv2.SOLVEPNP_IPPE_SQUARE
+                self._corners_3d(int(marker_id)), pts, self.K, self.dist, flags=cv2.SOLVEPNP_IPPE_SQUARE
             )
             if not ok:
                 continue

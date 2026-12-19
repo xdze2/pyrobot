@@ -21,7 +21,7 @@ import cv2
 import numpy as np
 import websockets
 
-URL = "ws://bird.local:8000/ws"
+URL = "ws://robot.local:8000/ws"
 OUT = Path("output/calib")
 # The printed board is portrait (5 x 7 squares), the screen one landscape.
 LAYOUTS = [(5, 7), (7, 5)]

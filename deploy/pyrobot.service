@@ -4,12 +4,14 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=bird
-WorkingDirectory=/home/bird/pyrobot
-ExecStart=/home/bird/venv/bin/python -m pyrobot.server --port 8000
+User=robot
+WorkingDirectory=/home/robot/pyrobot
+ExecStart=/home/robot/venv/bin/python -m pyrobot.server --port 8000
 Restart=on-failure
 RestartSec=3
 Environment=PYTHONUNBUFFERED=1
+# Small matrices (map, graph): more threads only take CPU from the control loop.
+Environment=OPENBLAS_NUM_THREADS=1
 
 [Install]
 WantedBy=multi-user.target

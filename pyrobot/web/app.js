@@ -8,6 +8,7 @@ const ctx = overlay.getContext("2d");
 let ws = null;
 let markers = [], markersT = 0;  // ArUco markers in the latest frame
 let landmarks = [];              // markers placed on the map
+let graph = null;                // graph SLAM: stops, markers, ellipses
 let route = [];                  // planned path, map metres
 let mapView = null;              // last drawMap transform, for clicks
 let config = { tof_fov_in_camera: [0.69, 0.91] };
@@ -33,6 +34,7 @@ function connect() {
     else if (msg.type === "goal_done") showGoalDone(msg);
     else if (msg.type === "map") updateMap(msg);
     else if (msg.type === "route") showRoute(msg);
+    else if (msg.type === "graph") showGraph(msg);
     else if (msg.type === "markers") { markers = msg.markers; markersT = performance.now(); drawOverlay(); }
     else if (msg.type === "landmarks") {
       landmarks = msg.landmarks;
@@ -436,7 +438,8 @@ function drawMap() {
   let b = mapBounds || { minU: ru, maxU: ru, minV: rv, maxV: rv };
   let minU = Math.min(b.minU, ru) - 8, maxU = Math.max(b.maxU, ru) + 8;
   let minV = Math.min(b.minV, rv) - 8, maxV = Math.max(b.maxV, rv) + 8;
-  for (const m of landmarks) {
+  const shown = graph && $("graphOn").checked ? graph : { stops: [], markers: [], sightings: [] };
+  for (const m of [...landmarks, ...shown.stops, ...shown.markers]) {
     const [u, v] = toPx(m.x, m.y);
     minU = Math.min(minU, u - 8); maxU = Math.max(maxU, u + 8);
     minV = Math.min(minV, v - 8); maxV = Math.max(maxV, v + 8);
@@ -491,6 +494,7 @@ function drawMap() {
     mapCtx.fillRect(gx - 1, gy - 18, 2, 18);
   }
 
+  drawGraph(shown, (p) => { const [u, v] = toPx(p.x, p.y); return [sx(u), sy(v)]; }, scale / cell);
   drawRobot(sx(ru), sy(rv), scale / cell);
 
   // Landmarks: green squares with their id (hollow while being placed),
@@ -520,6 +524,52 @@ function drawMap() {
 
   $("mapScale").textContent = "grid 50 cm";
 }
+
+// Graph SLAM: the stops and the moves between them, a thin line for each
+// sighting, round markers; the 95 % ellipses show how sure each place is.
+function drawGraph(g, at, pxPerM) {
+  const c = mapCtx;
+  const place = new Map(g.markers.map((m) => [m.id, at(m)]));
+  const line = (a, b) => { c.beginPath(); c.moveTo(...a); c.lineTo(...b); c.stroke(); };
+  c.save();
+  c.strokeStyle = "rgba(138,75,224,0.3)";
+  c.lineWidth = 1;
+  for (const [stop, id] of g.sightings) line(at(g.stops[stop]), place.get(id));
+  for (const p of [...g.stops, ...g.markers]) {
+    const [a, b, deg] = p.ellipse;
+    const f = (deg * Math.PI) / 180;  // CCW from map +x (up)
+    c.beginPath();
+    c.ellipse(...at(p), a * pxPerM, b * pxPerM, Math.atan2(-Math.cos(f), -Math.sin(f)), 0, 2 * Math.PI);
+    c.fillStyle = "rgba(138,75,224,0.12)";
+    c.fill();
+    c.strokeStyle = "rgba(138,75,224,0.5)";
+    c.stroke();
+  }
+  c.strokeStyle = c.fillStyle = "#8a4be0";
+  c.lineWidth = 2;
+  for (let i = 1; i < g.stops.length; i++) line(at(g.stops[i - 1]), at(g.stops[i]));
+  for (const p of g.stops) { c.beginPath(); c.arc(...at(p), 3, 0, 2 * Math.PI); c.fill(); }
+  c.font = "600 12px system-ui, sans-serif";
+  c.textAlign = "right";
+  c.textBaseline = "middle";
+  for (const m of g.markers) {
+    const [x, y] = at(m);
+    c.beginPath(); c.arc(x, y, 5, 0, 2 * Math.PI); c.fill();
+    c.fillText(`#${m.id}`, x - 9, y);
+  }
+  c.restore();
+}
+
+function showGraph(msg) {
+  graph = msg;
+  const parts = [`${msg.stops.length} stops`, `${msg.markers.length} markers`];
+  if (msg.dof) parts.push(`cost/dof ${msg.reduced_cost} (${msg.dof} dof)`);
+  if (msg.status) parts.push(msg.status);
+  $("graphInfo").textContent = msg.stops.length || msg.status ? parts.join(" · ") : "";
+  drawMap();
+}
+$("graphOn").addEventListener("change", drawMap);
+
 // Robot seen from above, to scale (from photos): spin centre on the wheel
 // axle, wheels 12 cm apart, chassis mostly behind the axle, red ToF board
 // at the front. Units: metres; forward = up before rotation.

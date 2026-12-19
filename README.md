@@ -18,7 +18,7 @@ Raspberry on wheels: a Pimoroni Trilobot (Raspberry Pi 4) driven from a web page
 
 ## Control page
 
-http://bird.local:8000
+http://robot.local:8000
 
 ![Control page: camera with the distance overlay, the map, the controls](docs/control-page.png)
 
@@ -58,6 +58,23 @@ start-up; an unreadable file is set aside as `map.npz.bad`. Known issue:
 some tall walls also show as covered when only the sensor's top rows get
 an echo.
 
+## Graph SLAM (display only)
+
+The purple graph on the map: the robot's stops and the markers, placed by
+weighted least squares (`pyrobot/slam.py`), with their 95 % ellipses. Each
+pause of about 1 s adds a stop. It does not correct the robot's position, and
+starts over when the robot is lifted, the map reset or the heading zeroed.
+
+Checked with a tape on two recorded drives: marker distances of 95 and
+177 cm came out within 1.5 cm. Every distance scales with the size of the
+printed markers: measure the black square (`marker_size_m` in `config.py`).
+
+```
+uv run --with matplotlib python scripts/slam_demo.py              # simulated
+uv run python scripts/record.py NAME                              # record a drive
+uv run --with matplotlib python scripts/slam_demo.py --log FILE   # solve it
+```
+
 ## Layout
 
 ```
@@ -66,6 +83,9 @@ pyrobot/
   robot.py           drive mixing, goals, safety stop (watchdog)
   control.py         closed-loop goals: turn, straight (heading hold), scan
   mapping.py         occupancy grid, scan matching, landmarks
+  slam.py            graph SLAM: solvers and simulator
+  slam_log.py        a drive -> stops, moves and sightings
+  slam_live.py       the graph solved while driving, for the page
   recorder.py        50 Hz run logs (JSONL in ~/pyrobot-logs on the robot)
   server.py          FastAPI app: page, WebSocket /ws (protocol in docstring)
   hardware/          motors (lgpio), camera (picamera2), tof, imu, sim
@@ -107,19 +127,20 @@ uv run python -m pyrobot.server --sim      # http://localhost:8000
 uv run pytest
 ```
 
-On the robot: `scripts/deploy.sh`, then open http://bird.local:8000.
-Logs: `ssh bird@bird.local journalctl -u pyrobot -f`.
+On the robot: `scripts/deploy.sh`, then open http://robot.local:8000.
+Logs: `ssh robot@robot.local journalctl -u pyrobot -f`.
 
-### Robot setup (already done on `bird`)
+### Robot setup (already done on `robot`)
 
 ```
 sudo raspi-config nonint do_i2c 0
 echo dtparam=i2c_arm_baudrate=1000000 | sudo tee -a /boot/firmware/config.txt
 sudo apt install --no-install-recommends python3-picamera2 python3-fastapi \
     python3-uvicorn python3-websockets python3-lgpio python3-numpy \
-    python3-opencv i2c-tools rsync
+    i2c-tools rsync
 python3 -m venv --system-site-packages ~/venv
-~/venv/bin/pip install vl53l5cx-ctypes
+# OpenCV from pip: python3-opencv (apt) takes 600 MB more.
+~/venv/bin/pip install --no-cache-dir 'opencv-python-headless<5' vl53l5cx-ctypes
 ```
 
 ## Safety

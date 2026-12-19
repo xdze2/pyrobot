@@ -115,7 +115,7 @@ def summary(log: list[dict]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("steps", help="JSON list of steps")
-    parser.add_argument("--url", default="ws://bird.local:8000/ws")
+    parser.add_argument("--url", default="ws://robot.local:8000/ws")
     parser.add_argument("--out", help="save the log as JSON")
     args = parser.parse_args()
     log = asyncio.run(run(args.url, json.loads(args.steps)))

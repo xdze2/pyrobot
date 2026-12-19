@@ -41,9 +41,11 @@ class Config:
     # Intrinsics for the 800x600 stream (scripts/camera/calibrate_charuco.py).
     camera_calibration: str = "config/camera_calibration.json"
 
-    # --- ArUco markers for movement calibration (scripts/camera/make_boards.py),
-    # DICT_4X4_50 ids 8 and 19. Printed at ~97 %: black square measured 97 mm.
-    marker_size_m: float = 0.097
+    # --- ArUco markers (scripts/camera/make_boards.py, DICT_4X4_50): side of
+    # the black square, measured. An error here scales every distance.
+    marker_size_m: float = 0.100
+    # Those printed at another size, (id, side): the first print, at ~97 %.
+    marker_sizes_m: tuple[tuple[int, float], ...] = ((8, 0.097), (19, 0.097))
 
     # --- IMU (MPU6050, I2C 0x68), used for the heading.
     imu_rate_hz: int = 200

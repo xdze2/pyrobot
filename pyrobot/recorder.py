@@ -1,8 +1,9 @@
 """Run recorder: samples robot state at a fixed rate into a JSONL file.
 
 Used to tune and check the control loops: each row has the wheel powers,
-the heading and rate from the IMU, and the latest ToF frame when a new one
-arrived since the previous row.
+the heading and rate from the IMU, and the latest ToF frame and marker
+sightings when new ones arrived since the previous row. These carry their own
+time `t` (same clock): the markers are known a moment after the image.
 """
 
 import asyncio
@@ -21,7 +22,9 @@ class Recorder:
         self._rows: list[dict] | None = None
         self._name = ""
         self._last_tof_t = None
+        self._last_markers_t = None
         self.latest_tof: dict | None = None  # set by the server
+        self.latest_markers: dict | None = None  # {"t", "seen": [...]}, idem
 
     @property
     def recording(self) -> bool:
@@ -48,7 +51,8 @@ class Recorder:
         imu = self._robot.imu
         if imu is not None and imu.state.calibrated:
             s = imu.state
-            row |= {"heading": round(s.heading, 3), "rate": round(s.rate, 3), "bias": round(s.bias, 4)}
+            row |= {"heading": round(s.heading, 3), "rate": round(s.rate, 3), "bias": round(s.bias, 4),
+                    "handled": s.handled}
         goal = self._robot.goal
         if goal is not None:
             row["target"] = goal.target
@@ -56,6 +60,10 @@ class Recorder:
         if tof is not None and tof["t"] != self._last_tof_t:
             self._last_tof_t = tof["t"]
             row["tof"] = {"t": tof["t"], "distance": tof["distance"], "valid": tof["valid"]}
+        markers = self.latest_markers
+        if markers is not None and markers["t"] != self._last_markers_t:
+            self._last_markers_t = markers["t"]
+            row["markers"] = markers
         self._rows.append(row)
 
     async def loop(self) -> None:

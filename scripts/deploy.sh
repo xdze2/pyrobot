@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Copy the code to the robot and (re)start the service.
-#   scripts/deploy.sh            # default host bird.local
-#   ROBOT=bird@192.168.1.20 scripts/deploy.sh
+#   scripts/deploy.sh            # default host robot.local
+#   ROBOT=robot@192.168.1.20 scripts/deploy.sh
 set -euo pipefail
 
-ROBOT="${ROBOT:-bird@bird.local}"
+ROBOT="${ROBOT:-robot@robot.local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 rsync -az --delete \
